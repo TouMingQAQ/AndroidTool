@@ -8,6 +8,8 @@ use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadI
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::keyboard_view::Key;
+
 pub struct EmbeddedWindow {
     window: HWND,
     visible: bool,
@@ -78,6 +80,7 @@ unsafe extern "system" fn find_window(window: HWND, parameter: LPARAM) -> i32 {
 
 pub const GAMEPAD_OVERLAY_TITLE: &str = "AndroidTool - Floating Gamepad";
 pub const PERFORMANCE_OVERLAY_TITLE: &str = "AndroidTool - Floating Performance";
+pub const KEYBOARD_OVERLAY_TITLE: &str = "AndroidTool - Floating Keyboard";
 
 pub fn own_mirror_overlays(parent: HWND) {
     unsafe extern "system" fn find(hwnd: HWND, parameter: LPARAM) -> i32 {
@@ -96,7 +99,7 @@ pub fn own_mirror_overlays(parent: HWND) {
         let title = String::from_utf16_lossy(&title[..length as usize]);
         if matches!(
             title.as_str(),
-            GAMEPAD_OVERLAY_TITLE | PERFORMANCE_OVERLAY_TITLE
+            GAMEPAD_OVERLAY_TITLE | PERFORMANCE_OVERLAY_TITLE | KEYBOARD_OVERLAY_TITLE
         ) {
             unsafe {
                 // Keep the native popups above the child video without making them globally topmost.
@@ -134,6 +137,13 @@ impl EmbeddedWindow {
             let target_thread = GetWindowThreadProcessId(self.window, &mut window_pid);
             if target_thread == 0 || window_pid != pid || IsWindowVisible(self.window) == 0 {
                 return Err("scrcpy 内嵌视频窗口尚未就绪。".to_owned());
+            }
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetGUIThreadInfo(target_thread, &mut info) != 0 && info.hwndFocus == self.window {
+                return Ok(());
             }
             let current_thread = GetCurrentThreadId();
             let attached = current_thread != target_thread;
@@ -240,6 +250,41 @@ impl EmbeddedWindow {
         Ok(true)
     }
 
+    pub fn post_key(&self, pid: u32, key: Key, down: bool) -> Result<(), String> {
+        unsafe {
+            let mut actual = 0;
+            if self.window.is_null()
+                || IsWindow(self.window) == 0
+                || GetWindowThreadProcessId(self.window, &mut actual) == 0
+                || actual != pid
+            {
+                return Err("scrcpy 键盘窗口已失效".to_owned());
+            }
+            let (message, value, flags) = match (key, down) {
+                // The zero scan code identifies a virtual event to SDL; it derives
+                // the scan code from the VK even if raw keyboard input is enabled.
+                (Key::Virtual(code), true) => (WM_KEYDOWN, code as usize, 1),
+                (Key::Virtual(code), false) => (
+                    WM_KEYUP,
+                    code as usize,
+                    1 | (((KF_REPEAT | KF_UP) << 16) as i32 as isize),
+                ),
+                // In default scrcpy SDK mode, digits/punctuation go through SDL
+                // text input, not Android down/up keycodes. Post the exact ASCII
+                // character once, independent of desktop keyboard layout.
+                (Key::Text(ch), true) => (WM_CHAR, ch as usize, 1),
+                (Key::Text(_), false) => return Ok(()),
+            };
+            if PostMessageW(self.window, message, value, flags) == 0 {
+                return Err(format!(
+                    "无法向 scrcpy 发送按键：{}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_attached(&self) -> bool {
         !self.window.is_null()
     }
@@ -310,8 +355,9 @@ mod tests {
             let parent = create(WS_OVERLAPPEDWINDOW, "Overlay test host");
             let gamepad = create(WS_POPUP, GAMEPAD_OVERLAY_TITLE);
             let performance = create(WS_POPUP, PERFORMANCE_OVERLAY_TITLE);
+            let keyboard = create(WS_POPUP, KEYBOARD_OVERLAY_TITLE);
             own_mirror_overlays(parent);
-            for window in [gamepad, performance] {
+            for window in [gamepad, performance, keyboard] {
                 assert_eq!(GetWindow(window, GW_OWNER), parent);
                 let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
                 assert_eq!(style & (WS_EX_TOPMOST | WS_EX_LAYERED), 0);

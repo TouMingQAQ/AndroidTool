@@ -194,6 +194,14 @@ struct ScreenState {
     canvas_rect: Option<Rect>,
     gamepad_overlay_position: Option<egui::Pos2>,
     gamepad_drag_offset: Option<Vec2>,
+    #[cfg(windows)]
+    keyboard_overlay_open: bool,
+    #[cfg(windows)]
+    keyboard_symbols: bool,
+    #[cfg(windows)]
+    keyboard_overlay_position: Option<egui::Pos2>,
+    #[cfg(windows)]
+    keyboard_drag_offset: Option<Vec2>,
     session: Option<ScreenSession>,
     texture: Option<TextureHandle>,
     texture_size: Option<[usize; 2]>,
@@ -216,6 +224,14 @@ impl Default for ScreenState {
             canvas_rect: None,
             gamepad_overlay_position: None,
             gamepad_drag_offset: None,
+            #[cfg(windows)]
+            keyboard_overlay_open: false,
+            #[cfg(windows)]
+            keyboard_symbols: false,
+            #[cfg(windows)]
+            keyboard_overlay_position: None,
+            #[cfg(windows)]
+            keyboard_drag_offset: None,
             session: None,
             texture: None,
             texture_size: None,
@@ -2671,16 +2687,12 @@ impl AndroidToolApp {
         let Some(area) = self.screen.canvas_rect else {
             return;
         };
-        let width = 330.0_f32
-            .min(area.width() - 16.0)
-            .min((area.height() - 98.0) * 560.0 / 360.0)
-            .max(1.0);
-        let size = egui::vec2(width, 82.0 + (width - 16.0).max(1.0) * 360.0 / 560.0);
+        let size = gamepad_overlay_size(area);
         let position = self
             .screen
             .gamepad_overlay_position
             .unwrap_or(egui::pos2(1.0, 1.0));
-        let rect = gamepad_overlay_rect(area, size, position);
+        let rect = floating_overlay_rect(area, size, position);
         let origin = ctx
             .input(|input| input.viewport().inner_rect.map(|rect| rect.min))
             .unwrap_or_default();
@@ -2693,141 +2705,158 @@ impl AndroidToolApp {
             egui::ViewportId::from_hash_of("floating-gamepad"),
             builder,
             |overlay_ctx, class| {
-                let draw = |ui: &mut Ui, app: &mut Self| {
-                    ui.spacing_mut().interact_size.y = 25.0;
-                    ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
-                    ui.horizontal(|ui| {
-                        let (handle, response) =
-                            ui.allocate_exact_size(egui::vec2(32.0, 25.0), Sense::drag());
-                        let response = response
-                            .on_hover_text("拖动手柄")
-                            .on_hover_cursor(egui::CursorIcon::Grab);
-                        for row in 0..3 {
-                            for column in 0..2 {
-                                ui.painter().circle_filled(
-                                    handle.center()
-                                        + egui::vec2(
-                                            (column as f32 - 0.5) * 5.0,
-                                            (row as f32 - 1.0) * 5.0,
-                                        ),
-                                    1.5,
-                                    colors.accent,
-                                );
-                            }
-                        }
-                        if let Some(pointer) = response.interact_pointer_pos() {
-                            let local = if class == egui::ViewportClass::Embedded {
-                                pointer - rect.min.to_vec2()
-                            } else {
-                                pointer
-                            };
-                            if response.drag_started() {
-                                app.screen.gamepad_drag_offset = Some(local.to_vec2());
-                            }
-                            if response.dragged() {
-                                let global = if class == egui::ViewportClass::Embedded {
-                                    pointer + origin.to_vec2()
-                                } else {
-                                    ui.input(|input| {
-                                        input
-                                            .viewport()
-                                            .inner_rect
-                                            .map(|rect| rect.min)
-                                            .unwrap_or(origin + rect.min.to_vec2())
-                                    }) + pointer.to_vec2()
-                                };
-                                let travel =
-                                    (area.size() - size - Vec2::splat(16.0)).max(Vec2::splat(1.0));
-                                let offset =
-                                    app.screen.gamepad_drag_offset.unwrap_or(local.to_vec2());
-                                let relative = (global
-                                    - origin
-                                    - offset
-                                    - area.min.to_vec2()
-                                    - Vec2::splat(8.0))
-                                    / travel;
-                                app.screen.gamepad_overlay_position = Some(egui::pos2(
-                                    relative.x.clamp(0.0, 1.0),
-                                    relative.y.clamp(0.0, 1.0),
-                                ));
-                                ctx.request_repaint();
-                            }
-                        }
-                        if response.drag_stopped() {
-                            app.screen.gamepad_drag_offset = None;
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("隐藏").clicked() {
-                                app.screen.gamepad_overlay_open = false;
-                                ctx.request_repaint();
-                            }
-                            if ui
-                                .small_button(if app.gamepad.enabled {
-                                    "断开手柄"
-                                } else {
-                                    "连接手柄"
-                                })
-                                .clicked()
-                            {
-                                if app.gamepad.enabled {
-                                    app.disconnect_gamepad();
-                                } else {
-                                    app.connect_gamepad();
-                                }
-                            }
-                        });
-                    });
-                    app.virtual_gamepad(ui);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&app.gamepad.last_action)
-                                .size(9.0)
-                                .color(colors.muted),
-                        )
-                        .truncate(),
-                    );
-                };
-                if class == egui::ViewportClass::Embedded {
-                    egui::Area::new(Id::new("floating-gamepad-fallback"))
-                        .fixed_pos(rect.min)
-                        .order(Order::Foreground)
-                        .show(overlay_ctx, |ui| {
-                            ui.set_width(size.x - 16.0);
-                            let hover = overlay_ctx
-                                .input(|input| input.pointer.hover_pos())
-                                .is_some_and(|pos| rect.contains(pos));
-                            Frame::new()
-                                .fill(overlay_background(colors.panel, hover))
-                                .corner_radius(14)
-                                .inner_margin(8)
-                                .show(ui, |ui| draw(ui, self));
-                        });
-                } else {
-                    if overlay_ctx.input(|input| input.viewport().close_requested()) {
-                        self.screen.gamepad_overlay_open = false;
-                    }
-                    egui::CentralPanel::default()
-                        .frame(Frame::NONE)
-                        .show(overlay_ctx, |ui| {
-                            let bounds = ui.max_rect();
-                            let hovered = ui
-                                .input(|input| input.pointer.hover_pos())
-                                .is_some_and(|pos| bounds.contains(pos));
-                            Frame::new()
-                                .fill(overlay_background(colors.panel, hovered))
-                                .corner_radius(14)
-                                .inner_margin(8)
-                                .show(ui, |ui| {
-                                    ui.set_min_size(
-                                        (bounds.size() - Vec2::splat(16.0)).max(Vec2::ZERO),
-                                    );
-                                    draw(ui, self);
-                                });
-                        });
-                    overlay_ctx.request_repaint_after(Duration::from_millis(16));
+                if overlay_ctx.input(|input| input.viewport().close_requested()) {
+                    self.screen.gamepad_overlay_open = false;
                 }
+                let placement = OverlayPlacement {
+                    area,
+                    rect,
+                    origin,
+                    class,
+                };
+                placement.show(
+                    overlay_ctx,
+                    "floating-gamepad-fallback",
+                    colors.panel,
+                    |ui, hovered| {
+                        if !self.screen.gamepad_overlay_open {
+                            return;
+                        }
+                        let mut hide = false;
+                        let mut connect = false;
+                        overlay_toolbar(
+                            ui,
+                            hovered,
+                            placement,
+                            "拖动手柄",
+                            &mut self.screen.gamepad_overlay_position,
+                            &mut self.screen.gamepad_drag_offset,
+                            |ui| {
+                                hide = ui.small_button("隐藏").clicked();
+                                connect = ui
+                                    .small_button(if self.gamepad.enabled {
+                                        "断开手柄"
+                                    } else {
+                                        "连接手柄"
+                                    })
+                                    .clicked();
+                            },
+                        );
+                        if hide {
+                            self.screen.gamepad_overlay_open = false;
+                            return;
+                        }
+                        if connect {
+                            if self.gamepad.enabled {
+                                self.disconnect_gamepad();
+                            } else {
+                                self.connect_gamepad();
+                            }
+                        }
+                        ui.scope(|ui| {
+                            ui.set_opacity(OVERLAY_CONTROL_OPACITY);
+                            self.virtual_gamepad(ui);
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&self.gamepad.last_action)
+                                    .size(9.0)
+                                    .color(colors.muted),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
             },
         );
+    }
+
+    #[cfg(windows)]
+    fn show_keyboard_overlay(&mut self, ctx: &egui::Context) {
+        use crate::keyboard_view::{self, KeyboardFrame};
+        use crate::mirror_window::KEYBOARD_OVERLAY_TITLE;
+        let visible = self.screen.keyboard_overlay_open
+            && self.screen_overlays_visible(ctx)
+            && self.config.scrcpy_enabled
+            && self.config.mirror_embedded
+            && self
+                .screen
+                .mirror
+                .as_ref()
+                .is_some_and(MirrorSession::is_attached);
+        let mut frame = KeyboardFrame::default();
+        if let Some(area) = self.screen.mirror_rect.filter(|_| visible)
+            && let Some(origin) =
+                ctx.input(|input| input.viewport().inner_rect.map(|rect| rect.min))
+            && let Some((size, default_position)) =
+                keyboard_overlay_layout(area, self.screen.gamepad_overlay_open)
+        {
+            let rect = floating_overlay_rect(
+                area,
+                size,
+                self.screen
+                    .keyboard_overlay_position
+                    .unwrap_or(default_position),
+            );
+            let builder =
+                floating_overlay_builder(KEYBOARD_OVERLAY_TITLE, origin + rect.min.to_vec2(), size);
+            let colors = theme::palette(ctx);
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("floating-keyboard"),
+                builder,
+                |overlay_ctx, class| {
+                    let placement = OverlayPlacement {
+                        area,
+                        rect,
+                        origin,
+                        class,
+                    };
+                    if overlay_ctx.input(|input| input.viewport().close_requested()) {
+                        self.screen.keyboard_overlay_open = false;
+                    }
+                    placement.show(
+                        overlay_ctx,
+                        "floating-keyboard-fallback",
+                        colors.panel,
+                        |ui, hovered| {
+                            if !self.screen.keyboard_overlay_open {
+                                return;
+                            }
+                            let mut hide = false;
+                            overlay_toolbar(
+                                ui,
+                                hovered,
+                                placement,
+                                "拖动键盘",
+                                &mut self.screen.keyboard_overlay_position,
+                                &mut self.screen.keyboard_drag_offset,
+                                |ui| hide = ui.small_button("隐藏").clicked(),
+                            );
+                            if hide {
+                                self.screen.keyboard_overlay_open = false;
+                                return;
+                            }
+                            frame = ui
+                                .scope(|ui| {
+                                    ui.set_opacity(OVERLAY_CONTROL_OPACITY);
+                                    keyboard_view::show(ui, self.screen.keyboard_symbols)
+                                })
+                                .inner;
+                        },
+                    );
+                },
+            );
+        } else {
+            self.screen.keyboard_drag_offset = None;
+        }
+        if frame.toggle_symbols {
+            self.screen.keyboard_symbols = !self.screen.keyboard_symbols;
+        }
+        if let Some(session) = &mut self.screen.mirror
+            && let Err(error) = session.update_virtual_keyboard(frame)
+        {
+            self.toast(error, false);
+        }
     }
 
     #[cfg(windows)]
@@ -3179,32 +3208,27 @@ impl AndroidToolApp {
                 .add_enabled_ui(session.is_some(), |ui| {
                     ui.add_sized(
                         [ui.available_width(), 34.0],
-                        egui::Button::new("键盘输入")
-                            .fill(colors.card)
-                            .corner_radius(9),
+                        egui::Button::new(if self.screen.keyboard_overlay_open {
+                            "隐藏键盘"
+                        } else {
+                            "显示键盘"
+                        })
+                        .fill(colors.card)
+                        .corner_radius(9),
                     )
                 })
                 .inner
-                .on_hover_text("聚焦内嵌投屏，用实体键盘直接控制手机")
+                .on_hover_text("显示虚拟键盘；实体键盘点击投屏画面即可输入")
                 .on_disabled_hover_text("内嵌视频连接后可用");
-            if response.clicked()
-                && let Some(session) = session
-            {
-                if let Err(error) = session.focus_embedded() {
-                    self.screen.error = Some(error);
-                } else {
-                    self.screen.error = None;
-                }
+            if response.clicked() {
+                self.screen.keyboard_overlay_open = !self.screen.keyboard_overlay_open;
             }
         }
-        ui.add(
-            egui::Label::new(
-                RichText::new("拖动左上角图标调整手柄位置")
-                    .size(9.5)
-                    .color(colors.muted),
-            )
-            .wrap(),
-        );
+        #[cfg(windows)]
+        let hint = "悬停显示浮窗工具栏；拖动左上角图标可调整位置";
+        #[cfg(not(windows))]
+        let hint = "悬停显示浮窗工具栏；拖动左上角图标调整手柄位置";
+        ui.add(egui::Label::new(RichText::new(hint).size(9.5).color(colors.muted)).wrap());
     }
 
     fn page_logcat(&mut self, ui: &mut Ui) {
@@ -5751,6 +5775,8 @@ impl eframe::App for AndroidToolApp {
         }
         self.show_gamepad_overlay(ctx);
         #[cfg(windows)]
+        self.show_keyboard_overlay(ctx);
+        #[cfg(windows)]
         {
             self.show_performance_overlay(ctx);
             if let Some(parent) = self.native_window {
@@ -5850,9 +5876,13 @@ fn device_picker_card(
     response.on_hover_text(&device.serial)
 }
 
+// 80% transparency leaves 20% opacity.
+const OVERLAY_CONTROL_OPACITY: f32 = 0.2;
+const OVERLAY_TOOLBAR_HEIGHT: f32 = 25.0;
+
 fn overlay_background(color: Color32, hovered: bool) -> Color32 {
     if hovered {
-        theme::alpha(color, 0.3)
+        theme::alpha(color, OVERLAY_CONTROL_OPACITY)
     } else {
         Color32::TRANSPARENT
     }
@@ -5875,7 +5905,7 @@ fn floating_overlay_builder(
         .with_inner_size(size)
 }
 
-fn gamepad_overlay_rect(area: Rect, size: Vec2, position: egui::Pos2) -> Rect {
+fn floating_overlay_rect(area: Rect, size: Vec2, position: egui::Pos2) -> Rect {
     let travel = (area.size() - size - Vec2::splat(16.0)).max(Vec2::ZERO);
     Rect::from_min_size(
         area.min
@@ -5883,6 +5913,156 @@ fn gamepad_overlay_rect(area: Rect, size: Vec2, position: egui::Pos2) -> Rect {
             + position.to_vec2().clamp(Vec2::ZERO, Vec2::splat(1.0)) * travel,
         size,
     )
+}
+
+fn gamepad_overlay_size(area: Rect) -> Vec2 {
+    let width = 330.0_f32
+        .min(area.width() - 16.0)
+        .min((area.height() - 98.0) * 560.0 / 360.0)
+        .max(1.0);
+    egui::vec2(width, 82.0 + (width - 16.0).max(1.0) * 360.0 / 560.0)
+}
+
+#[cfg(windows)]
+fn keyboard_overlay_layout(area: Rect, with_gamepad: bool) -> Option<(Vec2, egui::Pos2)> {
+    let height = 16.0 + OVERLAY_TOOLBAR_HEIGHT + 8.0 + crate::keyboard_view::BODY_HEIGHT;
+    let width = 380.0_f32.min(area.width() - 16.0);
+    if width < 208.0 || area.height() < height + 16.0 {
+        return None;
+    }
+    let mut position = egui::pos2(0.0, 1.0);
+    let mut width = width;
+    if with_gamepad {
+        let gamepad = gamepad_overlay_size(area);
+        let spare_width = area.width() - gamepad.x - 24.0;
+        if spare_width >= 208.0 {
+            width = width.min(spare_width);
+        } else {
+            // With a narrow canvas, stack above the gamepad if there is room.
+            let travel = area.height() - height - 16.0;
+            if travel >= gamepad.y + 8.0 {
+                position.y -= (gamepad.y + 8.0) / travel;
+            }
+        }
+    }
+    Some((egui::vec2(width, height), position))
+}
+
+#[derive(Clone, Copy)]
+struct OverlayPlacement {
+    area: Rect,
+    rect: Rect,
+    origin: egui::Pos2,
+    class: egui::ViewportClass,
+}
+
+impl OverlayPlacement {
+    fn show(
+        self,
+        ctx: &egui::Context,
+        id: &'static str,
+        panel: Color32,
+        draw: impl FnOnce(&mut Ui, bool),
+    ) {
+        let frame = |ui: &mut Ui, bounds: Rect| {
+            let hovered = ui
+                .input(|input| input.pointer.hover_pos())
+                .is_some_and(|p| bounds.contains(p));
+            Frame::new()
+                .fill(overlay_background(panel, hovered))
+                .corner_radius(14)
+                .inner_margin(8)
+                .show(ui, |ui| {
+                    ui.set_min_size((bounds.size() - Vec2::splat(16.0)).max(Vec2::ZERO));
+                    draw(ui, hovered);
+                });
+        };
+        if self.class == egui::ViewportClass::Embedded {
+            egui::Area::new(Id::new(id))
+                .fixed_pos(self.rect.min)
+                .order(Order::Foreground)
+                .show(ctx, |ui| {
+                    ui.set_width(self.rect.width());
+                    frame(ui, self.rect);
+                });
+        } else {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| frame(ui, ui.max_rect()));
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+}
+
+fn overlay_toolbar(
+    ui: &mut Ui,
+    hovered: bool,
+    placement: OverlayPlacement,
+    drag_label: &str,
+    position: &mut Option<egui::Pos2>,
+    drag_offset: &mut Option<Vec2>,
+    buttons: impl FnOnce(&mut Ui),
+) {
+    let colors = theme::palette(ui.ctx());
+    let mut builder = egui::UiBuilder::new();
+    if !hovered && drag_offset.is_none() {
+        builder = builder.invisible();
+    }
+    ui.scope_builder(builder, |ui| {
+        ui.spacing_mut().interact_size.y = OVERLAY_TOOLBAR_HEIGHT;
+        ui.horizontal(|ui| {
+            let (handle, response) =
+                ui.allocate_exact_size(egui::vec2(32.0, OVERLAY_TOOLBAR_HEIGHT), Sense::drag());
+            let response = response
+                .on_hover_text(drag_label)
+                .on_hover_cursor(egui::CursorIcon::Grab);
+            for y in [-5.0, 0.0, 5.0] {
+                for x in [-2.5, 2.5] {
+                    ui.painter().circle_filled(
+                        handle.center() + egui::vec2(x, y),
+                        1.5,
+                        colors.accent,
+                    );
+                }
+            }
+            if let Some(pointer) = response.interact_pointer_pos() {
+                let embedded = placement.class == egui::ViewportClass::Embedded;
+                let local = if embedded {
+                    pointer - placement.rect.min.to_vec2()
+                } else {
+                    pointer
+                };
+                if response.drag_started() {
+                    *drag_offset = Some(local.to_vec2());
+                }
+                if response.dragged() {
+                    let window_origin = if embedded {
+                        placement.origin
+                    } else {
+                        ui.input(|i| i.viewport().inner_rect.map(|r| r.min))
+                            .unwrap_or(placement.origin + placement.rect.min.to_vec2())
+                    };
+                    let global = window_origin + pointer.to_vec2();
+                    let travel =
+                        (placement.area.size() - placement.rect.size() - Vec2::splat(16.0))
+                            .max(Vec2::splat(1.0));
+                    let relative = (global
+                        - placement.origin
+                        - drag_offset.unwrap_or(local.to_vec2())
+                        - placement.area.min.to_vec2()
+                        - Vec2::splat(8.0))
+                        / travel;
+                    let relative = relative.clamp(Vec2::ZERO, Vec2::splat(1.0));
+                    *position = Some(egui::pos2(relative.x, relative.y));
+                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                }
+            }
+            if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                *drag_offset = None;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), buttons);
+        });
+    });
 }
 
 fn form_label(ui: &Ui, text: &str) -> RichText {
@@ -6701,12 +6881,12 @@ drwxrwx--- 2 root sdcard_rw 4096 2026-11-11 10:20 Download
     }
 
     #[test]
-    fn overlay_background_is_clear_until_hover_and_then_30_percent() {
+    fn overlay_background_is_clear_until_hover_then_80_percent_transparent() {
         let panel = Color32::from_rgb(80, 100, 120);
-        assert_eq!(overlay_background(panel, false), Color32::TRANSPARENT);
+        assert_eq!(overlay_background(panel, false).a(), 0);
         let hovered = overlay_background(panel, true);
-        assert_eq!(hovered.a(), 76);
-        assert_eq!(hovered, Color32::from_rgba_unmultiplied(80, 100, 120, 76));
+        assert_eq!(hovered.a(), 51);
+        assert_eq!(hovered, Color32::from_rgba_unmultiplied(80, 100, 120, 51));
     }
 
     #[test]
@@ -6718,7 +6898,7 @@ drwxrwx--- 2 root sdcard_rw 4096 2026-11-11 10:20 Download
                 egui::pos2(1.0, 1.0),
                 egui::pos2(-2.0, 3.0),
             ] {
-                let rect = gamepad_overlay_rect(area, egui::vec2(330.0, 246.0), position);
+                let rect = floating_overlay_rect(area, egui::vec2(330.0, 246.0), position);
                 assert!(area.shrink(7.0).contains_rect(rect));
             }
         }

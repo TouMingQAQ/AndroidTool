@@ -7,6 +7,8 @@ use std::thread;
 #[cfg(windows)]
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use crate::keyboard_view::{Key, KeyboardFrame};
 use crate::util;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +72,8 @@ pub struct MirrorSession {
     started: Instant,
     #[cfg(windows)]
     window: crate::mirror_window::EmbeddedWindow,
+    #[cfg(windows)]
+    virtual_keyboard: VirtualKeyboard,
     child: Child,
     receiver: Receiver<String>,
     lines: VecDeque<String>,
@@ -145,6 +149,8 @@ impl MirrorSession {
             started: Instant::now(),
             #[cfg(windows)]
             window: Default::default(),
+            #[cfg(windows)]
+            virtual_keyboard: VirtualKeyboard::default(),
             child,
             receiver,
             lines: VecDeque::new(),
@@ -194,8 +200,17 @@ impl MirrorSession {
     }
 
     #[cfg(windows)]
-    pub fn focus_embedded(&self) -> Result<(), String> {
-        self.window.focus(self.child.id())
+    pub fn update_virtual_keyboard(&mut self, frame: KeyboardFrame) -> Result<(), String> {
+        if !self.embedded {
+            return Ok(());
+        }
+        let pid = self.child.id();
+        self.virtual_keyboard.update(frame, |key, down| {
+            if down {
+                self.window.focus(pid)?;
+            }
+            self.window.post_key(pid, key, down)
+        })
     }
 
     pub fn is_attached(&self) -> bool {
@@ -216,6 +231,9 @@ impl MirrorSession {
         bounds: [i32; 4],
         visible: bool,
     ) -> Result<(), String> {
+        if !visible {
+            let _ = self.update_virtual_keyboard(KeyboardFrame::default());
+        }
         if self.embedded
             && !self.window.sync(self.child.id(), parent, bounds, visible)?
             && self.started.elapsed() > Duration::from_secs(20)
@@ -228,6 +246,8 @@ impl MirrorSession {
 
 impl Drop for MirrorSession {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        let _ = self.update_virtual_keyboard(KeyboardFrame::default());
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
         }
@@ -235,9 +255,109 @@ impl Drop for MirrorSession {
     }
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct VirtualKeyboard {
+    pointer_key: Option<Key>,
+    key_down: Option<u16>,
+}
+
+#[cfg(windows)]
+impl VirtualKeyboard {
+    fn update(
+        &mut self,
+        frame: KeyboardFrame,
+        mut send: impl FnMut(Key, bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let previous = std::mem::replace(&mut self.pointer_key, frame.held);
+        if previous != frame.held
+            && let Some(code) = self.key_down
+        {
+            send(Key::Virtual(code), false)?;
+            self.key_down = None;
+        }
+        // A previous frame already sent the press; a mouse-up click must not
+        // produce another tap. Only a tap with no previous press needs both edges.
+        let press = if previous != frame.held {
+            frame.held
+        } else {
+            None
+        };
+        let tap = frame
+            .tap
+            .filter(|key| previous != Some(*key) && frame.held != Some(*key));
+        if let Some(key) = press.or(tap) {
+            send(key, true)?;
+            if let Key::Virtual(code) = key {
+                self.key_down = Some(code);
+                if press.is_none() {
+                    send(key, false)?;
+                    self.key_down = None;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn virtual_keyboard_transitions_hold_release_tap_and_ascii() {
+        let mut keyboard = VirtualKeyboard::default();
+        let mut sent = Vec::new();
+        let mut send = |key, down| {
+            sent.push((key, down));
+            Ok(())
+        };
+        keyboard
+            .update(
+                KeyboardFrame {
+                    held: Some(Key::Virtual(0x51)),
+                    ..Default::default()
+                },
+                &mut send,
+            )
+            .unwrap();
+        keyboard
+            .update(
+                KeyboardFrame {
+                    held: Some(Key::Virtual(0x51)),
+                    ..Default::default()
+                },
+                &mut send,
+            )
+            .unwrap();
+        keyboard
+            .update(
+                KeyboardFrame {
+                    held: None,
+                    ..Default::default()
+                },
+                &mut send,
+            )
+            .unwrap();
+        keyboard
+            .update(
+                KeyboardFrame {
+                    tap: Some(Key::Text(b'7')),
+                    ..Default::default()
+                },
+                &mut send,
+            )
+            .unwrap();
+        assert_eq!(
+            sent,
+            vec![
+                (Key::Virtual(0x51), true),
+                (Key::Virtual(0x51), false),
+                (Key::Text(b'7'), true)
+            ]
+        );
+    }
 
     #[test]
     fn parses_scrcpy_fps_status() {

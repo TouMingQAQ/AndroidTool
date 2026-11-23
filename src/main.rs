@@ -10,6 +10,8 @@ mod gamepad;
 mod gamepad_hid;
 mod gamepad_view;
 mod installer;
+#[cfg(windows)]
+mod keyboard_view;
 mod logcat;
 mod mcp;
 mod mirror;
