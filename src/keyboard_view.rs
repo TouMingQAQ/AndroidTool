@@ -1,4 +1,4 @@
-use eframe::egui::{self, Align2, FontId, Sense, Ui, Vec2};
+use eframe::egui::{Align2, FontId, Sense, Ui, Vec2};
 
 use crate::theme;
 
@@ -135,6 +135,38 @@ const SYMBOLS: &[&[Cap]] = &[
     ],
 ];
 
+pub const SHIFT_VK: u16 = 0x10;
+
+fn physical_key_down(key: Key, pressed: &[u16]) -> bool {
+    let Key::Text(byte) = key else {
+        return matches!(key, Key::Virtual(code) if pressed.contains(&code));
+    };
+    let (code, shift_required, numpad) = match byte {
+        b'0'..=b'9' => (u16::from(byte), false, Some(0x60 + u16::from(byte - b'0'))),
+        b'!' => (0x31, true, None),
+        b'@' => (0x32, true, None),
+        b'#' => (0x33, true, None),
+        b'$' => (0x34, true, None),
+        b'%' => (0x35, true, None),
+        b'&' => (0x37, true, None),
+        b'*' => (0x38, true, Some(0x6a)),
+        b'(' => (0x39, true, None),
+        b')' => (0x30, true, None),
+        b',' => (0xbc, false, None),
+        b'.' => (0xbe, false, Some(0x6e)),
+        b'?' => (0xbf, true, None),
+        b';' => (0xba, false, None),
+        b':' => (0xba, true, None),
+        b'+' => (0xbb, true, Some(0x6b)),
+        b'-' => (0xbd, false, Some(0x6d)),
+        b'\'' => (0xde, false, None),
+        b'"' => (0xde, true, None),
+        _ => return false,
+    };
+    (pressed.contains(&code) && pressed.contains(&SHIFT_VK) == shift_required)
+        || numpad.is_some_and(|code| pressed.contains(&code))
+}
+
 const NAVIGATION: &[Cap] = &[
     vk("Esc", 0x1b, 1.4),
     vk("←", 0x25, 1.0),
@@ -149,7 +181,7 @@ const HEIGHT: f32 = 26.0;
 const WIDEST_UNITS: f32 = 10.0;
 pub const BODY_HEIGHT: f32 = 5.0 * HEIGHT + 4.0 * GAP;
 
-pub fn show(ui: &mut Ui, symbols: bool) -> KeyboardFrame {
+pub fn show(ui: &mut Ui, symbols: bool, pressed_virtual_keys: &[u16]) -> KeyboardFrame {
     let mut frame = KeyboardFrame::default();
     let colors = theme::palette(ui.ctx());
     let available = ui.available_width();
@@ -169,8 +201,12 @@ pub fn show(ui: &mut Ui, symbols: bool) -> KeyboardFrame {
                     Vec2::new(unit * cap.units, HEIGHT),
                     Sense::click_and_drag(),
                 );
-                let down =
+                let mouse_down =
                     response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+                let keyboard_down = cap
+                    .key
+                    .is_some_and(|key| physical_key_down(key, pressed_virtual_keys));
+                let down = mouse_down || keyboard_down;
                 let fill = if down {
                     colors.accent_dark
                 } else if response.hovered() {
@@ -187,7 +223,8 @@ pub fn show(ui: &mut Ui, symbols: bool) -> KeyboardFrame {
                     colors.text,
                 );
                 if let Some(key) = cap.key {
-                    if down {
+                    // Real keyboard events already reach scrcpy; highlight them only.
+                    if mouse_down {
                         frame.held = Some(key);
                     }
                     if response.clicked() {
@@ -205,13 +242,14 @@ pub fn show(ui: &mut Ui, symbols: bool) -> KeyboardFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Pos2, Rect};
+    use eframe::egui::{self, Pos2, Rect};
 
     fn draw(
         ctx: &egui::Context,
         time: f64,
         width: f32,
         symbols: bool,
+        pressed_virtual_keys: &[u16],
         events: Vec<egui::Event>,
     ) -> (KeyboardFrame, egui::FullOutput) {
         let mut frame = KeyboardFrame::default();
@@ -225,7 +263,7 @@ mod tests {
             |ctx| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| frame = show(ui, symbols));
+                    .show(ctx, |ui| frame = show(ui, symbols, pressed_virtual_keys));
             },
         );
         (frame, output)
@@ -243,19 +281,20 @@ mod tests {
     fn key_survives_hold_and_a_same_frame_click_is_reported() {
         let ctx = egui::Context::default();
         let pos = Pos2::new(16.0, 13.0);
-        draw(&ctx, 0.0, 360.0, false, vec![]);
+        draw(&ctx, 0.0, 360.0, false, &[], vec![]);
         let down = draw(
             &ctx,
             0.1,
             360.0,
             false,
+            &[],
             vec![egui::Event::PointerMoved(pos), pointer(pos, true)],
         )
         .0;
         assert_eq!(down.held, Some(Key::Virtual(0x51)));
-        assert_eq!(draw(&ctx, 3.0, 360.0, false, vec![]).0.held, down.held);
+        assert_eq!(draw(&ctx, 3.0, 360.0, false, &[], vec![]).0.held, down.held);
         assert_eq!(
-            draw(&ctx, 3.1, 360.0, false, vec![pointer(pos, false)])
+            draw(&ctx, 3.1, 360.0, false, &[], vec![pointer(pos, false)])
                 .0
                 .held,
             None
@@ -265,6 +304,7 @@ mod tests {
             3.2,
             360.0,
             true,
+            &[],
             vec![pointer(pos, true), pointer(pos, false)],
         )
         .0;
@@ -273,10 +313,45 @@ mod tests {
     }
 
     #[test]
+    fn physical_keyboard_highlights_matching_caps_without_sending_virtual_presses() {
+        let ctx = egui::Context::default();
+        let accent = theme::palette(&ctx).accent_dark;
+        let highlighted_count = |output: egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .filter(|clipped| {
+                    matches!(
+                        &clipped.shape, egui::epaint::Shape::Rect(rect) if rect.fill == accent
+                    )
+                })
+                .count()
+        };
+        let (frame, output) = draw(&ctx, 0.0, 360.0, false, &[0x51, 0x20], vec![]);
+        assert!(frame.held.is_none());
+        assert!(frame.tap.is_none());
+        assert_eq!(highlighted_count(output), 2);
+        assert_eq!(
+            highlighted_count(draw(&ctx, 0.1, 360.0, false, &[], vec![]).1),
+            0
+        );
+    }
+
+    #[test]
+    fn shifted_symbols_and_base_keys_do_not_share_highlights() {
+        assert!(physical_key_down(Key::Text(b'1'), &[0x31]));
+        assert!(!physical_key_down(Key::Text(b'!'), &[0x31]));
+        assert!(!physical_key_down(Key::Text(b'1'), &[0x31, SHIFT_VK]));
+        assert!(physical_key_down(Key::Text(b'!'), &[0x31, SHIFT_VK]));
+        assert!(physical_key_down(Key::Text(b'1'), &[0x61]));
+        assert!(physical_key_down(Key::Text(b'+'), &[0x6b]));
+    }
+
+    #[test]
     fn both_layouts_fit_their_panel() {
         for width in [224.0, 368.0] {
             for symbols in [false, true] {
-                let output = draw(&egui::Context::default(), 0.0, width, symbols, vec![]).1;
+                let output = draw(&egui::Context::default(), 0.0, width, symbols, &[], vec![]).1;
                 for shape in output.shapes {
                     let rect = shape.shape.visual_bounding_rect();
                     if rect.is_positive() {

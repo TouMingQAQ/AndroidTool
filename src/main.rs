@@ -16,6 +16,8 @@ mod logcat;
 mod mcp;
 mod mirror;
 #[cfg(windows)]
+mod mirror_overlay;
+#[cfg(windows)]
 mod mirror_window;
 mod screen;
 mod theme;

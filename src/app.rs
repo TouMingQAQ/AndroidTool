@@ -23,6 +23,8 @@ use crate::logcat::{
     process_matches_package,
 };
 use crate::mirror::{MirrorOptions, MirrorSession};
+#[cfg(windows)]
+use crate::mirror_overlay;
 use crate::screen::{ScreenEvent, ScreenSession};
 use crate::theme;
 use crate::tools::{ToolEvent, ToolKind, ToolSession, ToolVersion};
@@ -2603,7 +2605,7 @@ impl AndroidToolApp {
         else {
             return;
         };
-        let Some(canvas) = self.screen.mirror_rect else {
+        let (Some(parent), Some(canvas)) = (self.native_window, self.screen.mirror_rect) else {
             return;
         };
         let Some(origin) = ctx.input(|input| input.viewport().inner_rect.map(|rect| rect.min))
@@ -2639,9 +2641,12 @@ impl AndroidToolApp {
             builder,
             |overlay_ctx, class| {
                 let draw = |ui: &mut Ui, rect: Rect| {
-                    let hovered = ui
-                        .input(|input| input.pointer.hover_pos())
-                        .is_some_and(|pos| rect.contains(pos));
+                    let hovered = if class == egui::ViewportClass::Embedded {
+                        ui.input(|input| input.pointer.hover_pos())
+                            .is_some_and(|pos| rect.contains(pos))
+                    } else {
+                        mirror_overlay::hovered(parent, PERFORMANCE_OVERLAY_TITLE)
+                    };
                     let painter = ui.painter_at(rect.shrink(1.0));
                     painter.rect_filled(rect, 12, overlay_background(colors.panel, hovered));
                     let text_width = rect.width() - 16.0;
@@ -2672,7 +2677,12 @@ impl AndroidToolApp {
                 } else {
                     egui::CentralPanel::default()
                         .frame(Frame::NONE)
-                        .show(overlay_ctx, |ui| draw(ui, ui.max_rect()));
+                        .show(overlay_ctx, |ui| {
+                            mirror_overlay::begin(ui, parent, PERFORMANCE_OVERLAY_TITLE);
+                            draw(ui, ui.max_rect());
+                        });
+                    mirror_overlay::end(overlay_ctx);
+                    overlay_ctx.request_repaint_after(Duration::from_millis(33));
                 }
             },
         );
@@ -2718,6 +2728,8 @@ impl AndroidToolApp {
                     overlay_ctx,
                     "floating-gamepad-fallback",
                     colors.panel,
+                    #[cfg(windows)]
+                    self.native_window.map(|parent| (parent, title)),
                     |ui, hovered| {
                         if !self.screen.gamepad_overlay_open {
                             return;
@@ -2818,6 +2830,9 @@ impl AndroidToolApp {
                         overlay_ctx,
                         "floating-keyboard-fallback",
                         colors.panel,
+                        #[cfg(windows)]
+                        self.native_window
+                            .map(|parent| (parent, KEYBOARD_OVERLAY_TITLE)),
                         |ui, hovered| {
                             if !self.screen.keyboard_overlay_open {
                                 return;
@@ -2836,10 +2851,14 @@ impl AndroidToolApp {
                                 self.screen.keyboard_overlay_open = false;
                                 return;
                             }
+                            let pressed = self
+                                .native_window
+                                .map(mirror_overlay::physical_virtual_keys_down)
+                                .unwrap_or_default();
                             frame = ui
                                 .scope(|ui| {
                                     ui.set_opacity(OVERLAY_CONTROL_OPACITY);
-                                    keyboard_view::show(ui, self.screen.keyboard_symbols)
+                                    keyboard_view::show(ui, self.screen.keyboard_symbols, &pressed)
                                 })
                                 .inner;
                         },
@@ -5777,12 +5796,7 @@ impl eframe::App for AndroidToolApp {
         #[cfg(windows)]
         self.show_keyboard_overlay(ctx);
         #[cfg(windows)]
-        {
-            self.show_performance_overlay(ctx);
-            if let Some(parent) = self.native_window {
-                crate::mirror_window::own_mirror_overlays(parent as _);
-            }
-        }
+        self.show_performance_overlay(ctx);
         self.send_gamepad_state();
         self.show_wireless_modal(ctx);
         self.show_signing_modal(ctx);
@@ -5876,13 +5890,14 @@ fn device_picker_card(
     response.on_hover_text(&device.serial)
 }
 
-// 80% transparency leaves 20% opacity.
-const OVERLAY_CONTROL_OPACITY: f32 = 0.2;
+// Fixed 20% transparency (80% opacity) for the gamepad and keyboard controls.
+const OVERLAY_CONTROL_OPACITY: f32 = 0.8;
+const OVERLAY_BACKGROUND_OPACITY: f32 = 0.2;
 const OVERLAY_TOOLBAR_HEIGHT: f32 = 25.0;
 
 fn overlay_background(color: Color32, hovered: bool) -> Color32 {
     if hovered {
-        theme::alpha(color, OVERLAY_CONTROL_OPACITY)
+        theme::alpha(color, OVERLAY_BACKGROUND_OPACITY)
     } else {
         Color32::TRANSPARENT
     }
@@ -5893,16 +5908,21 @@ fn floating_overlay_builder(
     position: egui::Pos2,
     size: Vec2,
 ) -> egui::ViewportBuilder {
-    egui::ViewportBuilder::default()
+    let builder = egui::ViewportBuilder::default()
         .with_title(title)
         .with_decorations(false)
-        .with_transparent(true)
         .with_has_shadow(false)
         .with_resizable(false)
         .with_taskbar(false)
         .with_active(false)
         .with_position(position)
-        .with_inner_size(size)
+        .with_inner_size(size);
+    // Windows only shows the viewport after its first layered bitmap is ready.
+    #[cfg(windows)]
+    let builder = builder.with_visible(false);
+    #[cfg(not(windows))]
+    let builder = builder.with_transparent(true);
+    builder
 }
 
 fn floating_overlay_rect(area: Rect, size: Vec2, position: egui::Pos2) -> Rect {
@@ -5962,12 +5982,21 @@ impl OverlayPlacement {
         ctx: &egui::Context,
         id: &'static str,
         panel: Color32,
+        #[cfg(windows)] native: Option<(isize, &'static str)>,
         draw: impl FnOnce(&mut Ui, bool),
     ) {
         let frame = |ui: &mut Ui, bounds: Rect| {
             let hovered = ui
                 .input(|input| input.pointer.hover_pos())
                 .is_some_and(|p| bounds.contains(p));
+            #[cfg(windows)]
+            let hovered = if let (false, Some((parent, title))) =
+                (self.class == egui::ViewportClass::Embedded, native)
+            {
+                mirror_overlay::hovered(parent, title)
+            } else {
+                hovered
+            };
             Frame::new()
                 .fill(overlay_background(panel, hovered))
                 .corner_radius(14)
@@ -5988,7 +6017,17 @@ impl OverlayPlacement {
         } else {
             egui::CentralPanel::default()
                 .frame(Frame::NONE)
-                .show(ctx, |ui| frame(ui, ui.max_rect()));
+                .show(ctx, |ui| {
+                    #[cfg(windows)]
+                    if let Some((parent, title)) = native {
+                        mirror_overlay::begin(ui, parent, title);
+                    }
+                    frame(ui, ui.max_rect());
+                });
+            #[cfg(windows)]
+            if native.is_some() {
+                mirror_overlay::end(ctx);
+            }
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
@@ -6882,6 +6921,7 @@ drwxrwx--- 2 root sdcard_rw 4096 2026-11-11 10:20 Download
 
     #[test]
     fn overlay_background_is_clear_until_hover_then_80_percent_transparent() {
+        assert_eq!(OVERLAY_CONTROL_OPACITY, 0.8);
         let panel = Color32::from_rgb(80, 100, 120);
         assert_eq!(overlay_background(panel, false).a(), 0);
         let hovered = overlay_background(panel, true);

@@ -82,54 +82,6 @@ pub const GAMEPAD_OVERLAY_TITLE: &str = "AndroidTool - Floating Gamepad";
 pub const PERFORMANCE_OVERLAY_TITLE: &str = "AndroidTool - Floating Performance";
 pub const KEYBOARD_OVERLAY_TITLE: &str = "AndroidTool - Floating Keyboard";
 
-pub fn own_mirror_overlays(parent: HWND) {
-    unsafe extern "system" fn find(hwnd: HWND, parameter: LPARAM) -> i32 {
-        let parent = parameter as HWND;
-        let mut parent_pid = 0;
-        let mut window_pid = 0;
-        unsafe {
-            GetWindowThreadProcessId(parent, &mut parent_pid);
-            GetWindowThreadProcessId(hwnd, &mut window_pid);
-        }
-        if parent_pid != window_pid {
-            return 1;
-        }
-        let mut title = [0_u16; 128];
-        let length = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
-        let title = String::from_utf16_lossy(&title[..length as usize]);
-        if matches!(
-            title.as_str(),
-            GAMEPAD_OVERLAY_TITLE | PERFORMANCE_OVERLAY_TITLE | KEYBOARD_OVERLAY_TITLE
-        ) {
-            unsafe {
-                // Keep the native popups above the child video without making them globally topmost.
-                if GetWindow(hwnd, GW_OWNER) != parent {
-                    SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, parent as isize);
-                    SetWindowPos(
-                        hwnd,
-                        HWND_TOP,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
-                }
-                // Let winit/DWM compose the GL backbuffer's per-pixel alpha. WS_EX_LAYERED
-                // requires its own bitmap/alpha pipeline and can break that transparency.
-                let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-                if style & WS_EX_NOACTIVATE == 0 {
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (style | WS_EX_NOACTIVATE) as isize);
-                }
-            }
-        }
-        1
-    }
-    unsafe {
-        EnumWindows(Some(find), parent as LPARAM);
-    }
-}
-
 impl EmbeddedWindow {
     pub fn focus(&self, pid: u32) -> Result<(), String> {
         unsafe {
@@ -328,44 +280,6 @@ impl EmbeddedWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn floating_overlays_are_owned_without_overriding_dwm_alpha() {
-        unsafe {
-            let class: Vec<_> = "STATIC\0".encode_utf16().collect();
-            let create = |style, title: &str| {
-                let title: Vec<_> = title.encode_utf16().chain([0]).collect();
-                let window = CreateWindowExW(
-                    0,
-                    class.as_ptr(),
-                    title.as_ptr(),
-                    style,
-                    0,
-                    0,
-                    330,
-                    246,
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                    null_mut(),
-                );
-                assert!(!window.is_null());
-                window
-            };
-            let parent = create(WS_OVERLAPPEDWINDOW, "Overlay test host");
-            let gamepad = create(WS_POPUP, GAMEPAD_OVERLAY_TITLE);
-            let performance = create(WS_POPUP, PERFORMANCE_OVERLAY_TITLE);
-            let keyboard = create(WS_POPUP, KEYBOARD_OVERLAY_TITLE);
-            own_mirror_overlays(parent);
-            for window in [gamepad, performance, keyboard] {
-                assert_eq!(GetWindow(window, GW_OWNER), parent);
-                let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
-                assert_eq!(style & (WS_EX_TOPMOST | WS_EX_LAYERED), 0);
-                assert_ne!(style & WS_EX_NOACTIVATE, 0);
-            }
-            DestroyWindow(parent);
-        }
-    }
 
     #[test]
     fn video_surface_stays_in_parent_client_area() {
