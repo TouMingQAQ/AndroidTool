@@ -103,8 +103,14 @@ impl MirrorSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if embedded {
-            // Keep startup offscreen until the renderer is attached to the page.
+            // Forward digits and punctuation as keycodes even without SDL text focus.
+            // Embedded input is delivered through the forwarded Windows
+            // messages. Disable SDL raw input so PostMessage key edges are
+            // consumed even when their scan code is present.
+            command.env("SDL_WINDOWS_RAW_KEYBOARD", "0");
             command.args([
+                "--keyboard=sdk",
+                "--raw-key-events",
                 "--window-borderless",
                 "--no-window-aspect-ratio-lock",
                 "--window-x=-16000",
@@ -207,10 +213,19 @@ impl MirrorSession {
         let pid = self.child.id();
         self.virtual_keyboard.update(frame, |key, down| {
             if down {
+                // SDL uses its focused keyboard window for both keys and text.
                 self.window.focus(pid)?;
             }
             self.window.post_key(pid, key, down)
         })
+    }
+
+    #[cfg(windows)]
+    pub fn focus_keyboard(&self) -> Result<(), String> {
+        if self.embedded {
+            self.window.focus(self.child.id())?;
+        }
+        Ok(())
     }
 
     pub fn is_attached(&self) -> bool {
@@ -247,7 +262,9 @@ impl MirrorSession {
 impl Drop for MirrorSession {
     fn drop(&mut self) {
         #[cfg(windows)]
-        let _ = self.update_virtual_keyboard(KeyboardFrame::default());
+        {
+            let _ = self.update_virtual_keyboard(KeyboardFrame::default());
+        }
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
         }
@@ -288,12 +305,15 @@ impl VirtualKeyboard {
             .filter(|key| previous != Some(*key) && frame.held != Some(*key));
         if let Some(key) = press.or(tap) {
             send(key, true)?;
-            if let Key::Virtual(code) = key {
-                self.key_down = Some(code);
-                if press.is_none() {
-                    send(key, false)?;
-                    self.key_down = None;
+            match key {
+                Key::Virtual(code) => {
+                    self.key_down = Some(code);
+                    if press.is_none() {
+                        send(key, false)?;
+                        self.key_down = None;
+                    }
                 }
+                Key::Text(_) => send(key, false)?,
             }
         }
         Ok(())
@@ -354,7 +374,8 @@ mod tests {
             vec![
                 (Key::Virtual(0x51), true),
                 (Key::Virtual(0x51), false),
-                (Key::Text(b'7'), true)
+                (Key::Text(b'7'), true),
+                (Key::Text(b'7'), false)
             ]
         );
     }
@@ -511,6 +532,8 @@ mod tests {
         assert!(args.contains(&"--video-bit-rate=8M".to_owned()));
         assert!(args.contains(&"--video-codec=h264".to_owned()));
         assert!(args.contains(&"--render-fit=letterbox".to_owned()));
+        assert!(!args.iter().any(|arg| arg.starts_with("--keyboard=")));
+        assert!(!args.iter().any(|arg| arg == "--raw-key-events"));
         assert!(!args.iter().any(|arg| arg.contains("video-buffer")));
     }
 

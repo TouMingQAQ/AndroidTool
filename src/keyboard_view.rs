@@ -137,6 +137,22 @@ const SYMBOLS: &[&[Cap]] = &[
 
 pub const SHIFT_VK: u16 = 0x10;
 
+/// Physical digit and letter presses select the corresponding floating layout.
+/// Arrows and numpad navigation keys are intentionally not treated as digits.
+pub fn physical_layout_change(previous: &[u16], pressed: &[u16]) -> Option<bool> {
+    let mut newly_pressed = pressed.iter().filter(|code| !previous.contains(code));
+    if newly_pressed
+        .clone()
+        .any(|code| (0x30..=0x39).contains(code) || (0x60..=0x69).contains(code))
+    {
+        Some(true)
+    } else if newly_pressed.any(|code| (0x41..=0x5a).contains(code)) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 fn physical_key_down(key: Key, pressed: &[u16]) -> bool {
     let Key::Text(byte) = key else {
         return matches!(key, Key::Virtual(code) if pressed.contains(&code));
@@ -335,6 +351,18 @@ mod tests {
             highlighted_count(draw(&ctx, 0.1, 360.0, false, &[], vec![]).1),
             0
         );
+    }
+
+    #[test]
+    fn physical_numbers_and_letters_switch_layout_but_arrows_do_not() {
+        assert_eq!(physical_layout_change(&[], &[0x31]), Some(true));
+        assert_eq!(physical_layout_change(&[], &[0x60]), Some(true));
+        assert_eq!(physical_layout_change(&[], &[0x25, 0x26, 0x27, 0x28]), None);
+        assert_eq!(physical_layout_change(&[], &[0x41]), Some(false));
+        assert_eq!(physical_layout_change(&[], &[0x20, 0x0d]), None);
+        assert_eq!(physical_layout_change(&[0x31], &[0x31]), None);
+        assert_eq!(physical_layout_change(&[0x31], &[0x31, 0x42]), Some(false));
+        assert_eq!(physical_layout_change(&[0x42], &[0x42, 0x32]), Some(true));
     }
 
     #[test]

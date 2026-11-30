@@ -518,7 +518,6 @@ pub fn show(
     for (key, label, x) in [("left_thumb", "L3", 248.0), ("right_thumb", "R3", 312.0)] {
         pad.button(key, label, (x, 285.0), egui::vec2(34.0, 22.0), dark, false);
     }
-    pad.text(280.0, 340.0, "点击按键 / 拖动摇杆", 11.0, colors.muted);
     pad.actions
 }
 

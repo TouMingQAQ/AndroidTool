@@ -1,13 +1,13 @@
 //! Presents the mirror's egui floating viewports with explicit per-pixel Windows alpha.
 
-use std::{cell::RefCell, ptr::null_mut, sync::Arc};
+use std::{cell::RefCell, collections::HashMap, ptr::null_mut, sync::Arc};
 
 use eframe::{
     egui, egui_glow,
     glow::{self, HasContext},
 };
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, POINT, RECT, SIZE, SetLastError},
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SetLastError},
     Graphics::Gdi::*,
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::*,
@@ -121,8 +121,28 @@ fn callback(
 }
 
 // The two paint callbacks bracket the viewport's draw calls on the UI thread.
+#[derive(Clone, Copy, Default)]
+struct LockState {
+    locked: bool,
+    unlock: RECT,
+}
+
 thread_local! {
     static FRAME: RefCell<Option<(HWND, isize, Framebuffer)>> = const { RefCell::new(None) };
+    static LOCKED: RefCell<HashMap<String, LockState>> = RefCell::new(HashMap::new());
+}
+
+/// Keep the overlay visible but let all mouse input except the unlock icon pass through.
+pub fn set_locked(title: &str, locked: bool, unlock: Option<egui::Rect>, pixels_per_point: f32) {
+    let unlock = unlock.map_or(RECT::default(), |r| RECT {
+        left: (r.left() * pixels_per_point).round() as i32,
+        top: (r.top() * pixels_per_point).round() as i32,
+        right: (r.right() * pixels_per_point).round() as i32,
+        bottom: (r.bottom() * pixels_per_point).round() as i32,
+    });
+    LOCKED.with_borrow_mut(|states| {
+        states.insert(title.to_owned(), LockState { locked, unlock });
+    });
 }
 
 struct Framebuffer {
@@ -207,10 +227,101 @@ impl Framebuffer {
             });
             self.restore(gl);
             if let Some(bitmap) = bitmap {
-                present_bitmap(hwnd, parent, bitmap, self.width, self.height);
+                let lock = window_title(hwnd)
+                    .and_then(|title| LOCKED.with_borrow(|states| states.get(&title).copied()))
+                    .unwrap_or_default();
+                present_bitmap(hwnd, parent, bitmap, self.width, self.height, lock);
                 DeleteObject(bitmap);
             }
         }
+    }
+}
+
+const OVERLAY_PROC_PROP: &str = "AndroidToolOverlayOriginalProc";
+
+fn window_title(hwnd: HWND) -> Option<String> {
+    let mut text = [0u16; 128];
+    let len = unsafe { GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32) };
+    (len > 0).then(|| String::from_utf16_lossy(&text[..len as usize]))
+}
+
+unsafe fn ensure_subclass(hwnd: HWND) {
+    unsafe {
+        if !GetPropW(
+            hwnd,
+            OVERLAY_PROC_PROP
+                .encode_utf16()
+                .chain([0])
+                .collect::<Vec<_>>()
+                .as_ptr(),
+        )
+        .is_null()
+        {
+            return;
+        }
+        SetLastError(0);
+        let previous = SetWindowLongPtrW(
+            hwnd,
+            GWLP_WNDPROC,
+            overlay_wndproc as *const () as usize as isize,
+        );
+        if previous != 0 || std::io::Error::last_os_error().raw_os_error() == Some(0) {
+            let property: Vec<u16> = OVERLAY_PROC_PROP.encode_utf16().chain([0]).collect();
+            SetPropW(
+                hwnd,
+                property.as_ptr(),
+                if previous == 0 {
+                    1usize as *mut _
+                } else {
+                    previous as *mut _
+                },
+            );
+        }
+    }
+}
+
+unsafe extern "system" fn overlay_wndproc(
+    hwnd: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_NCHITTEST {
+        let title = window_title(hwnd);
+        if let Some(lock) =
+            title.and_then(|title| LOCKED.with_borrow(|states| states.get(&title).copied()))
+        {
+            if lock.locked {
+                let mut point = POINT {
+                    x: i32::from(lparam as i16),
+                    y: i32::from((lparam >> 16) as i16),
+                };
+                unsafe {
+                    ScreenToClient(hwnd, &mut point);
+                }
+                return if (lock.unlock.left..lock.unlock.right).contains(&point.x)
+                    && (lock.unlock.top..lock.unlock.bottom).contains(&point.y)
+                {
+                    HTCLIENT as LRESULT
+                } else {
+                    HTTRANSPARENT as LRESULT
+                };
+            }
+        }
+    }
+    let property: Vec<u16> = OVERLAY_PROC_PROP.encode_utf16().chain([0]).collect();
+    let previous = unsafe {
+        if message == WM_NCDESTROY {
+            RemovePropW(hwnd, property.as_ptr())
+        } else {
+            GetPropW(hwnd, property.as_ptr())
+        }
+    };
+    if previous.is_null() || previous as usize == 1 {
+        unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+    } else {
+        let previous: WNDPROC = unsafe { std::mem::transmute(previous) };
+        unsafe { CallWindowProcW(previous, hwnd, message, wparam, lparam) }
     }
 }
 
@@ -247,6 +358,7 @@ unsafe fn present_bitmap(
     bitmap: HBITMAP,
     width: i32,
     height: i32,
+    lock: LockState,
 ) -> bool {
     unsafe {
         if GetWindow(hwnd, GW_OWNER) != parent {
@@ -262,7 +374,23 @@ unsafe fn present_bitmap(
             );
         }
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let wanted = style | WS_EX_LAYERED | WS_EX_NOACTIVATE;
+        let unlock_hovered = if lock.locked {
+            let mut cursor = POINT::default();
+            GetCursorPos(&mut cursor) != 0
+                && ScreenToClient(hwnd, &mut cursor) != 0
+                && (lock.unlock.left..lock.unlock.right).contains(&cursor.x)
+                && (lock.unlock.top..lock.unlock.bottom).contains(&cursor.y)
+        } else {
+            false
+        };
+        // Per-pixel layered hit testing ignores transparent pixels. Toggle the
+        // extended transparent style to preserve the unlock glyph while passing
+        // pointer input through every other part of this separate native window.
+        let wanted = if lock.locked && !unlock_hovered {
+            style | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
+        } else {
+            (style | WS_EX_LAYERED | WS_EX_NOACTIVATE) & !WS_EX_TRANSPARENT
+        };
         if wanted != style {
             SetLastError(0);
             if SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted as isize) == 0
@@ -271,6 +399,7 @@ unsafe fn present_bitmap(
                 return false;
             }
         }
+        ensure_subclass(hwnd);
         let dc = CreateCompatibleDC(null_mut());
         if dc.is_null() {
             return false;
@@ -345,7 +474,14 @@ mod tests {
                 pixels.copy_from_slice(&[0, 0, 0, 0, 0, 0, 51, 51, 0, 51, 0, 51, 51, 0, 0, 51]);
             })
             .unwrap();
-            assert!(present_bitmap(overlay, parent, bitmap, 2, 2));
+            assert!(present_bitmap(
+                overlay,
+                parent,
+                bitmap,
+                2,
+                2,
+                LockState::default()
+            ));
             assert_eq!(GetWindow(overlay, GW_OWNER), parent);
             assert_ne!(IsWindowVisible(overlay), 0);
             let style = GetWindowLongPtrW(overlay, GWL_EXSTYLE) as u32;

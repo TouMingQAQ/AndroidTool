@@ -97,13 +97,19 @@ enum Icon {
     Terminal,
     Package,
     Gamepad,
+    #[cfg(windows)]
+    Keyboard,
     Folder,
     Sliders,
     Device,
     Warning,
     Link,
+    EyeOff,
+    Lock,
+    Unlock,
     Activity,
     Code,
+    File,
 }
 
 #[derive(Debug)]
@@ -193,13 +199,20 @@ struct ScreenState {
     mirror_status: String,
     mirror_rect: Option<Rect>,
     gamepad_overlay_open: bool,
+    gamepad_overlay_locked: bool,
     canvas_rect: Option<Rect>,
     gamepad_overlay_position: Option<egui::Pos2>,
     gamepad_drag_offset: Option<Vec2>,
     #[cfg(windows)]
     keyboard_overlay_open: bool,
     #[cfg(windows)]
+    keyboard_linked: bool,
+    #[cfg(windows)]
+    keyboard_overlay_locked: bool,
+    #[cfg(windows)]
     keyboard_symbols: bool,
+    #[cfg(windows)]
+    keyboard_previous_pressed: Vec<u16>,
     #[cfg(windows)]
     keyboard_overlay_position: Option<egui::Pos2>,
     #[cfg(windows)]
@@ -223,13 +236,20 @@ impl Default for ScreenState {
             mirror_status: String::new(),
             mirror_rect: None,
             gamepad_overlay_open: false,
+            gamepad_overlay_locked: false,
             canvas_rect: None,
             gamepad_overlay_position: None,
             gamepad_drag_offset: None,
             #[cfg(windows)]
             keyboard_overlay_open: false,
             #[cfg(windows)]
+            keyboard_linked: false,
+            #[cfg(windows)]
+            keyboard_overlay_locked: false,
+            #[cfg(windows)]
             keyboard_symbols: false,
+            #[cfg(windows)]
+            keyboard_previous_pressed: Vec::new(),
             #[cfg(windows)]
             keyboard_overlay_position: None,
             #[cfg(windows)]
@@ -358,11 +378,29 @@ struct RemoteEntry {
     modified: String,
 }
 
+#[derive(Debug, Clone)]
+struct LocalEntry {
+    path: PathBuf,
+    name: String,
+    is_dir: bool,
+}
+
+#[derive(Debug, Clone)]
+enum FilePropertyTarget {
+    Local(PathBuf),
+    Remote { path: String, entry: RemoteEntry },
+}
+
 struct FilesState {
+    local_path: PathBuf,
+    local_path_input: String,
+    local_entries: Vec<LocalEntry>,
+    selected_local: Option<PathBuf>,
+    native_icons: HashMap<PathBuf, TextureHandle>,
     remote_path: String,
     entries: Vec<RemoteEntry>,
-    local_files: Vec<PathBuf>,
     selected_remote: Option<usize>,
+    properties: Option<FilePropertyTarget>,
     status: String,
     error: Option<String>,
     loading: bool,
@@ -370,11 +408,17 @@ struct FilesState {
 
 impl Default for FilesState {
     fn default() -> Self {
+        let local_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self {
+            local_path_input: local_path.display().to_string(),
+            local_path,
+            local_entries: Vec::new(),
+            selected_local: None,
+            native_icons: HashMap::new(),
             remote_path: "/sdcard/Download".to_owned(),
             entries: Vec::new(),
-            local_files: Vec::new(),
             selected_remote: None,
+            properties: None,
             status: String::new(),
             error: None,
             loading: false,
@@ -489,6 +533,7 @@ impl AndroidToolApp {
             if let Ok(handle) = cc.window_handle() {
                 if let RawWindowHandle::Win32(handle) = handle.as_raw() {
                     app.native_window = Some(handle.hwnd.get());
+                    crate::mirror_window::set_keyboard_parent(handle.hwnd.get());
                 }
             }
         }
@@ -558,6 +603,7 @@ impl AndroidToolApp {
             mcp_error: String::new(),
             mcp_signing_id: String::new(),
         };
+        app.load_local_dir(app.files.local_path.clone());
         if connect_devices {
             app.ensure_watcher();
             app.refresh_devices_now();
@@ -1589,8 +1635,9 @@ impl AndroidToolApp {
             } else if kind != PackageKind::Unknown && self.config.auto_install_drops {
                 self.enqueue_package(path, false);
             } else {
-                if !self.files.local_files.contains(&path) {
-                    self.files.local_files.push(path.clone());
+                if let Some(parent) = path.parent() {
+                    self.load_local_dir(parent.to_path_buf());
+                    self.files.selected_local = Some(path.clone());
                 }
                 self.toast(
                     format!("已加入文件工作区：{}", util::file_name(&path)),
@@ -2730,33 +2777,37 @@ impl AndroidToolApp {
                     colors.panel,
                     #[cfg(windows)]
                     self.native_window.map(|parent| (parent, title)),
+                    self.screen.gamepad_overlay_locked,
                     |ui, hovered| {
                         if !self.screen.gamepad_overlay_open {
-                            return;
+                            return None;
                         }
                         let mut hide = false;
                         let mut connect = false;
-                        overlay_toolbar(
+                        let unlock_rect = overlay_toolbar(
                             ui,
                             hovered,
                             placement,
                             "拖动手柄",
                             &mut self.screen.gamepad_overlay_position,
                             &mut self.screen.gamepad_drag_offset,
+                            &mut self.screen.gamepad_overlay_locked,
                             |ui| {
-                                hide = ui.small_button("隐藏").clicked();
-                                connect = ui
-                                    .small_button(if self.gamepad.enabled {
-                                        "断开手柄"
-                                    } else {
-                                        "连接手柄"
-                                    })
+                                hide = overlay_icon_button(ui, Icon::EyeOff, "隐藏手柄浮窗", false)
                                     .clicked();
+                                connect = overlay_link_button(
+                                    ui,
+                                    Icon::Gamepad,
+                                    self.gamepad.enabled,
+                                    "连接虚拟手柄",
+                                    "断开虚拟手柄",
+                                )
+                                .clicked();
                             },
                         );
                         if hide {
                             self.screen.gamepad_overlay_open = false;
-                            return;
+                            return None;
                         }
                         if connect {
                             if self.gamepad.enabled {
@@ -2769,14 +2820,10 @@ impl AndroidToolApp {
                             ui.set_opacity(OVERLAY_CONTROL_OPACITY);
                             self.virtual_gamepad(ui);
                         });
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&self.gamepad.last_action)
-                                    .size(9.0)
-                                    .color(colors.muted),
-                            )
-                            .truncate(),
-                        );
+                        if self.screen.gamepad_overlay_locked {
+                            self.gamepad.virtual_state = GamepadVisualState::default();
+                        }
+                        unlock_rect
                     },
                 );
             },
@@ -2797,6 +2844,24 @@ impl AndroidToolApp {
                 .as_ref()
                 .is_some_and(MirrorSession::is_attached);
         let mut frame = KeyboardFrame::default();
+        if visible {
+            // Physical key state is sampled via GetAsyncKeyState because SDL
+            // owns focus; keep polling fast enough to observe short key edges.
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+        let pressed = if visible {
+            self.native_window
+                .map(mirror_overlay::physical_virtual_keys_down)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if let Some(symbols) =
+            keyboard_view::physical_layout_change(&self.screen.keyboard_previous_pressed, &pressed)
+        {
+            self.screen.keyboard_symbols = symbols;
+        }
+        self.screen.keyboard_previous_pressed = pressed.clone();
         if let Some(area) = self.screen.mirror_rect.filter(|_| visible)
             && let Some(origin) =
                 ctx.input(|input| input.viewport().inner_rect.map(|rect| rect.min))
@@ -2833,34 +2898,53 @@ impl AndroidToolApp {
                         #[cfg(windows)]
                         self.native_window
                             .map(|parent| (parent, KEYBOARD_OVERLAY_TITLE)),
+                        self.screen.keyboard_overlay_locked,
                         |ui, hovered| {
                             if !self.screen.keyboard_overlay_open {
-                                return;
+                                return None;
                             }
                             let mut hide = false;
-                            overlay_toolbar(
+                            let mut link = false;
+                            let unlock_rect = overlay_toolbar(
                                 ui,
                                 hovered,
                                 placement,
                                 "拖动键盘",
                                 &mut self.screen.keyboard_overlay_position,
                                 &mut self.screen.keyboard_drag_offset,
-                                |ui| hide = ui.small_button("隐藏").clicked(),
+                                &mut self.screen.keyboard_overlay_locked,
+                                |ui| {
+                                    hide = overlay_icon_button(
+                                        ui,
+                                        Icon::EyeOff,
+                                        "隐藏键盘浮窗",
+                                        false,
+                                    )
+                                    .clicked();
+                                    link = overlay_link_button(
+                                        ui,
+                                        Icon::Keyboard,
+                                        self.screen.keyboard_linked,
+                                        "连接模拟键盘",
+                                        "断开模拟键盘",
+                                    )
+                                    .clicked();
+                                },
                             );
                             if hide {
                                 self.screen.keyboard_overlay_open = false;
-                                return;
+                                return None;
                             }
-                            let pressed = self
-                                .native_window
-                                .map(mirror_overlay::physical_virtual_keys_down)
-                                .unwrap_or_default();
+                            if link {
+                                self.toggle_keyboard_link();
+                            }
                             frame = ui
                                 .scope(|ui| {
                                     ui.set_opacity(OVERLAY_CONTROL_OPACITY);
                                     keyboard_view::show(ui, self.screen.keyboard_symbols, &pressed)
                                 })
                                 .inner;
+                            unlock_rect
                         },
                     );
                 },
@@ -2871,8 +2955,32 @@ impl AndroidToolApp {
         if frame.toggle_symbols {
             self.screen.keyboard_symbols = !self.screen.keyboard_symbols;
         }
+        if self.screen.keyboard_overlay_locked || !self.screen.keyboard_linked {
+            frame = KeyboardFrame::default();
+        }
         if let Some(session) = &mut self.screen.mirror
             && let Err(error) = session.update_virtual_keyboard(frame)
+        {
+            self.toast(error, false);
+        }
+        let accepts_keyboard = self.screen.keyboard_linked
+            && self.screen_overlays_visible(ctx)
+            && self.screen.mirror_rect.is_some()
+            && self
+                .screen
+                .mirror
+                .as_ref()
+                .is_some_and(MirrorSession::is_attached)
+            && !ctx.memory(|memory| memory.has_focus(Id::new("screen-ascii-input")));
+        crate::mirror_window::set_keyboard_linked(accepts_keyboard);
+    }
+
+    #[cfg(windows)]
+    fn toggle_keyboard_link(&mut self) {
+        self.screen.keyboard_linked = !self.screen.keyboard_linked;
+        if self.screen.keyboard_linked
+            && let Some(session) = self.screen.mirror.as_ref()
+            && let Err(error) = session.focus_keyboard()
         {
             self.toast(error, false);
         }
@@ -3105,6 +3213,7 @@ impl AndroidToolApp {
         ui.label(RichText::new("文本输入").size(11.0).color(colors.muted));
         let response = ui.add(
             TextEdit::singleline(&mut self.screen.text_input)
+                .id(Id::new("screen-ascii-input"))
                 .hint_text("ASCII 文本")
                 .desired_width(f32::INFINITY),
         );
@@ -3190,64 +3299,48 @@ impl AndroidToolApp {
             ui.add_space(8.0);
             ui.label(RichText::new(error).size(10.0).color(colors.red));
         }
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new(if self.config.scrcpy_enabled {
-                "点击画面使用 scrcpy 鼠标键盘控制。"
-            } else {
-                "左键点击 / 拖动发送触摸，右键返回。"
-            })
-            .size(9.5)
-            .color(colors.muted),
-        );
         ui.add_space(10.0);
-        if ui
-            .add_sized(
-                [ui.available_width(), 34.0],
-                egui::Button::new(if self.screen.gamepad_overlay_open {
-                    "隐藏手柄"
+        ui.horizontal(|ui| {
+            let gamepad = overlay_link_button(
+                ui,
+                Icon::Gamepad,
+                self.gamepad.enabled,
+                "连接虚拟手柄",
+                "断开虚拟手柄",
+            );
+            if gamepad.clicked() {
+                self.screen.gamepad_overlay_open = true;
+                if self.gamepad.enabled {
+                    self.disconnect_gamepad();
                 } else {
-                    "显示手柄"
-                })
-                .fill(colors.card)
-                .corner_radius(9),
-            )
-            .clicked()
-        {
-            self.screen.gamepad_overlay_open = !self.screen.gamepad_overlay_open;
-        }
-        #[cfg(windows)]
-        if self.config.scrcpy_enabled && self.config.mirror_embedded {
-            let session = self
-                .screen
-                .mirror
-                .as_ref()
-                .filter(|session| session.is_attached());
-            let response = ui
-                .add_enabled_ui(session.is_some(), |ui| {
-                    ui.add_sized(
-                        [ui.available_width(), 34.0],
-                        egui::Button::new(if self.screen.keyboard_overlay_open {
-                            "隐藏键盘"
-                        } else {
-                            "显示键盘"
-                        })
-                        .fill(colors.card)
-                        .corner_radius(9),
-                    )
-                })
-                .inner
-                .on_hover_text("显示虚拟键盘；实体键盘点击投屏画面即可输入")
-                .on_disabled_hover_text("内嵌视频连接后可用");
-            if response.clicked() {
-                self.screen.keyboard_overlay_open = !self.screen.keyboard_overlay_open;
+                    self.connect_gamepad();
+                }
             }
-        }
-        #[cfg(windows)]
-        let hint = "悬停显示浮窗工具栏；拖动左上角图标可调整位置";
-        #[cfg(not(windows))]
-        let hint = "悬停显示浮窗工具栏；拖动左上角图标调整手柄位置";
-        ui.add(egui::Label::new(RichText::new(hint).size(9.5).color(colors.muted)).wrap());
+            #[cfg(windows)]
+            if self.config.scrcpy_enabled && self.config.mirror_embedded {
+                let can_connect = self
+                    .screen
+                    .mirror
+                    .as_ref()
+                    .is_some_and(MirrorSession::is_attached);
+                let keyboard = ui
+                    .add_enabled_ui(can_connect, |ui| {
+                        overlay_link_button(
+                            ui,
+                            Icon::Keyboard,
+                            self.screen.keyboard_linked,
+                            "连接模拟键盘",
+                            "断开模拟键盘",
+                        )
+                    })
+                    .inner
+                    .on_disabled_hover_text("内嵌视频连接后可用");
+                if keyboard.clicked() {
+                    self.toggle_keyboard_link();
+                    self.screen.keyboard_overlay_open = true;
+                }
+            }
+        });
     }
 
     fn page_logcat(&mut self, ui: &mut Ui) {
@@ -4010,12 +4103,6 @@ impl AndroidToolApp {
             }
         }
         self.gamepad.virtual_state = state;
-        if !self.gamepad.enabled
-            && (!self.gamepad.virtual_state.buttons.is_empty()
-                || self.gamepad.virtual_state.sticks != [[0.0; 2]; 2])
-        {
-            self.gamepad.last_action = "请在手柄控制页连接原生手柄".to_owned();
-        }
     }
 
     fn page_gamepad(&mut self, ui: &mut Ui) {
@@ -4231,7 +4318,7 @@ impl AndroidToolApp {
             return;
         }
         ui.horizontal_top(|ui| {
-            let left_width = (ui.available_width() * 0.29).clamp(220.0, 300.0);
+            let left_width = (ui.available_width() * 0.48).clamp(300.0, 620.0);
             ui.allocate_ui_with_layout(
                 egui::vec2(left_width, ui.available_height()),
                 Layout::top_down(Align::Min),
@@ -4246,126 +4333,119 @@ impl AndroidToolApp {
                 |ui| self.remote_files_panel(ui),
             );
         });
+        self.show_file_properties(ui.ctx());
     }
 
     fn local_files_panel(&mut self, ui: &mut Ui) {
         let colors = theme::palette(ui.ctx());
-        self.section_title(ui, "本地文件", "拖入窗口即可添加");
-        ui.add_space(4.0);
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 76.0), Sense::hover());
-        ui.painter().rect_filled(
-            rect,
-            CornerRadius::same(12),
-            Color32::from_rgba_unmultiplied(43, 218, 195, 8),
+        self.section_title(ui, "本地文件", "系统文件");
+        let response = ui.add(
+            TextEdit::singleline(&mut self.files.local_path_input)
+                .desired_width(ui.available_width()),
         );
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(12),
-            Stroke::new(1.0, theme::alpha(colors.accent, 0.3)),
-            egui::StrokeKind::Inside,
-        );
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "将任意文件拖入 AndroidTool\n上传到当前设备目录",
-            FontId::new(11.0, egui::FontFamily::Proportional),
-            colors.muted,
-        );
-        if ui
-            .add_sized(
-                [ui.available_width(), 33.0],
-                egui::Button::new("添加文件")
-                    .fill(colors.card)
-                    .corner_radius(9),
-            )
-            .clicked()
-        {
-            if let Some(paths) = rfd::FileDialog::new().pick_files() {
-                for path in paths {
-                    if !self.files.local_files.contains(&path) {
-                        self.files.local_files.push(path);
+        if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            self.load_local_dir(PathBuf::from(&self.files.local_path_input));
+        }
+        ui.horizontal(|ui| {
+            if ui.button("上级").clicked() {
+                let parent = self
+                    .files
+                    .local_path
+                    .parent()
+                    .unwrap_or(&self.files.local_path)
+                    .to_path_buf();
+                self.load_local_dir(parent);
+            }
+            if ui.button("前往").clicked() {
+                self.load_local_dir(PathBuf::from(&self.files.local_path_input));
+            }
+            if ui.button("刷新").clicked() {
+                self.load_local_dir(self.files.local_path.clone());
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let selected = self.files.selected_local.clone();
+                if ui
+                    .add_enabled(selected.is_some(), egui::Button::new("复制到手机"))
+                    .clicked()
+                {
+                    if let Some(path) = selected {
+                        self.copy_local_to_device(path);
                     }
                 }
-            }
-        }
-        ui.add_space(8.0);
-        let mut remove = None;
+            });
+        });
+        ui.separator();
+        let entries = self.files.local_entries.clone();
+        let mut navigate = None;
         ScrollArea::vertical()
             .id_salt("local-files")
-            .max_height((ui.available_height() - 90.0).max(100.0))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if self.files.local_files.is_empty() {
-                    ui.label(
-                        RichText::new("还没有本地文件")
-                            .size(10.5)
-                            .color(colors.muted),
+                for entry in entries {
+                    let selected = self.files.selected_local.as_ref() == Some(&entry.path);
+                    let native_icon = if entry.is_dir {
+                        None
+                    } else {
+                        self.local_file_icon(ui.ctx(), &entry.path)
+                    };
+                    let response = file_entry_row(
+                        ui,
+                        &entry.name,
+                        entry.is_dir,
+                        selected,
+                        colors.accent,
+                        colors.text,
+                        colors.card_hover,
+                        native_icon.as_ref(),
                     );
+                    if response.clicked() {
+                        self.files.selected_local = Some(entry.path.clone());
+                    }
+                    if response.double_clicked() && entry.is_dir {
+                        navigate = Some(entry.path.clone());
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button("复制到手机当前目录").clicked() {
+                            self.copy_local_to_device(entry.path.clone());
+                            ui.close();
+                        }
+                        if ui.button("删除").clicked() {
+                            let confirm = rfd::MessageDialog::new()
+                                .set_title("删除文件")
+                                .set_description(format!("确定删除 {}？", entry.path.display()))
+                                .set_buttons(rfd::MessageButtons::YesNo)
+                                .show();
+                            if confirm == rfd::MessageDialogResult::Yes {
+                                let result = if entry.is_dir {
+                                    std::fs::remove_dir_all(&entry.path)
+                                } else {
+                                    std::fs::remove_file(&entry.path)
+                                };
+                                match result {
+                                    Ok(()) => self.load_local_dir(self.files.local_path.clone()),
+                                    Err(error) => self.files.status = format!("删除失败：{error}"),
+                                }
+                            }
+                            ui.close();
+                        }
+                        if ui.button("属性").clicked() {
+                            self.files.properties =
+                                Some(FilePropertyTarget::Local(entry.path.clone()));
+                            ui.close();
+                        }
+                    });
                 }
-                for (index, path) in self.files.local_files.iter().enumerate() {
-                    let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-                    Frame::new()
-                        .fill(colors.panel)
-                        .stroke(Stroke::new(1.0, colors.border))
-                        .corner_radius(9)
-                        .inner_margin(Margin::symmetric(9, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(util::truncate_chars(
-                                            &util::file_name(path),
-                                            28,
-                                        ))
-                                        .size(10.5),
-                                    );
-                                    ui.label(
-                                        RichText::new(util::format_bytes(size))
-                                            .size(9.0)
-                                            .color(colors.muted),
-                                    );
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new("×")
-                                                .fill(Color32::TRANSPARENT)
-                                                .stroke(Stroke::NONE),
-                                        )
-                                        .clicked()
-                                    {
-                                        remove = Some(index);
-                                    }
-                                });
-                            });
-                        });
+                if self.files.local_entries.is_empty() {
+                    ui.label(RichText::new("此目录为空").color(colors.muted));
                 }
             });
-        if let Some(index) = remove {
-            self.files.local_files.remove(index);
-        }
-        ui.add_space(8.0);
-        if ui
-            .add_sized(
-                [ui.available_width(), 36.0],
-                egui::Button::new(
-                    RichText::new(format!("上传 {} 个文件", self.files.local_files.len()))
-                        .color(colors.bg)
-                        .strong(),
-                )
-                .fill(colors.accent)
-                .corner_radius(9),
-            )
-            .clicked()
-        {
-            self.upload_local_files();
+        if let Some(path) = navigate {
+            self.load_local_dir(path);
         }
         if !self.files.status.is_empty() {
-            ui.add_space(6.0);
             ui.label(
-                RichText::new(util::truncate_chars(&self.files.status, 120))
-                    .size(9.5)
+                RichText::new(&self.files.status)
+                    .size(10.0)
                     .color(colors.muted),
             );
         }
@@ -4373,8 +4453,7 @@ impl AndroidToolApp {
 
     fn remote_files_panel(&mut self, ui: &mut Ui) {
         let colors = theme::palette(ui.ctx());
-        self.section_title(ui, "设备文件", "浏览 / 下载 / 导航");
-        ui.add_space(4.0);
+        self.section_title(ui, "手机文件", "设备存储");
         let response = ui.add(
             TextEdit::singleline(&mut self.files.remote_path).desired_width(ui.available_width()),
         );
@@ -4405,6 +4484,7 @@ impl AndroidToolApp {
                 self.load_remote_dir(path);
             }
         });
+        ui.separator();
         if let Some(error) = self.files.error.as_ref() {
             ui.label(RichText::new(error).size(10.0).color(colors.red));
         }
@@ -4414,114 +4494,198 @@ impl AndroidToolApp {
         ui.add_space(5.0);
         let mut navigate = None;
         let mut download = None;
-        let height = (ui.available_height() - 12.0).max(180.0);
-        ScrollArea::both()
+        ScrollArea::vertical()
             .id_salt("remote-files")
             .auto_shrink([false, false])
-            .max_height(height)
             .show(ui, |ui| {
-                ui.set_min_width(620.0);
                 if self.files.entries.is_empty()
                     && !self.files.loading
                     && self.files.error.is_none()
                 {
                     ui.label("此目录为空");
                 }
-                egui::Grid::new("remote-file-grid")
-                    .num_columns(4)
-                    .spacing([12.0, 6.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("名称").size(10.0).color(colors.muted));
-                        ui.label(RichText::new("大小").size(10.0).color(colors.muted));
-                        ui.label(RichText::new("权限").size(10.0).color(colors.muted));
-                        ui.label(RichText::new("修改时间").size(10.0).color(colors.muted));
-                        ui.end_row();
-                        for (index, entry) in self.files.entries.iter().enumerate() {
-                            let name = if entry.is_dir {
-                                format!("[D] {}", entry.name)
-                            } else {
-                                format!("[F] {}", entry.name)
-                            };
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(util::truncate_chars(&name, 34))
-                                            .size(10.5)
-                                            .color(if entry.is_dir {
-                                                colors.accent
-                                            } else {
-                                                colors.text
-                                            }),
-                                    )
-                                    .fill(if self.files.selected_remote == Some(index) {
-                                        colors.card_hover
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .stroke(Stroke::NONE),
-                                )
-                                .clicked()
-                            {
-                                self.files.selected_remote = Some(index);
-                                if entry.is_dir {
-                                    navigate = Some(util::join_remote_path(
-                                        &self.files.remote_path,
-                                        &entry.name,
-                                    ));
-                                }
-                            }
-                            ui.label(
-                                RichText::new(if entry.is_dir {
-                                    "—".to_owned()
-                                } else {
-                                    util::format_bytes(entry.size)
-                                })
-                                .size(9.5)
-                                .color(colors.muted),
-                            );
-                            ui.label(
-                                RichText::new(&entry.permission)
-                                    .monospace()
-                                    .size(9.0)
-                                    .color(colors.muted),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(&entry.modified).size(9.0).color(colors.muted),
-                                );
-                                if !entry.is_dir && ui.small("下载").on_hover_text("下载").clicked()
-                                {
-                                    download = Some(util::join_remote_path(
-                                        &self.files.remote_path,
-                                        &entry.name,
-                                    ));
-                                }
+                let entries = self.files.entries.clone();
+                for (index, entry) in entries.into_iter().enumerate() {
+                    let response = file_entry_row(
+                        ui,
+                        &entry.name,
+                        entry.is_dir,
+                        self.files.selected_remote == Some(index),
+                        colors.accent,
+                        colors.text,
+                        colors.card_hover,
+                        None,
+                    );
+                    if response.clicked() {
+                        self.files.selected_remote = Some(index);
+                    }
+                    if response.double_clicked() && entry.is_dir {
+                        navigate =
+                            Some(util::join_remote_path(&self.files.remote_path, &entry.name));
+                    }
+                    let remote = util::join_remote_path(&self.files.remote_path, &entry.name);
+                    response.context_menu(|ui| {
+                        if !entry.is_dir && ui.button("下载到本地当前目录").clicked() {
+                            download = Some(remote.clone());
+                            ui.close();
+                        }
+                        if ui.button("属性").clicked() {
+                            self.files.properties = Some(FilePropertyTarget::Remote {
+                                path: remote.clone(),
+                                entry: entry.clone(),
                             });
-                            ui.end_row();
+                            ui.close();
                         }
                     });
+                }
             });
         if let Some(path) = navigate {
             self.load_remote_dir(path);
         }
         if let Some(remote) = download {
-            if let Some(local) = rfd::FileDialog::new()
-                .set_file_name(remote.rsplit('/').next().unwrap_or("download"))
-                .save_file()
-            {
-                if let (Some(adb_path), Some(serial)) =
-                    (self.adb_path(), self.active_serial_online())
-                {
-                    self.files.status = "正在下载…".to_owned();
-                    self.adb_worker.submit(AdbJob {
-                        adb_path,
-                        serial,
-                        task: AdbTask::Pull { remote, local },
-                        label: "PULL".to_owned(),
-                    });
+            if let (Some(adb_path), Some(serial)) = (self.adb_path(), self.active_serial_online()) {
+                let local = self
+                    .files
+                    .local_path
+                    .join(remote.rsplit('/').next().unwrap_or("download"));
+                self.files.status = "正在下载…".to_owned();
+                self.adb_worker.submit(AdbJob {
+                    adb_path,
+                    serial,
+                    task: AdbTask::Pull { remote, local },
+                    label: "PULL".to_owned(),
+                });
+            }
+        }
+    }
+
+    fn local_file_icon(&mut self, ctx: &egui::Context, path: &Path) -> Option<TextureHandle> {
+        if let Some(icon) = self.files.native_icons.get(path) {
+            return Some(icon.clone());
+        }
+        #[cfg(windows)]
+        {
+            let (width, height, rgba) = windows_file_icon_rgba(path)?;
+            let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+            let texture = ctx.load_texture(
+                format!("file-icon:{}", path.display()),
+                image,
+                TextureOptions::LINEAR,
+            );
+            self.files
+                .native_icons
+                .insert(path.to_path_buf(), texture.clone());
+            Some(texture)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (ctx, path);
+            None
+        }
+    }
+
+    fn load_local_dir(&mut self, path: PathBuf) {
+        self.files.native_icons.clear();
+        match std::fs::read_dir(&path) {
+            Ok(entries) => {
+                let mut parsed = entries
+                    .filter_map(Result::ok)
+                    .filter_map(|entry| {
+                        let file_type = entry.file_type().ok()?;
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        Some(LocalEntry {
+                            path: entry.path(),
+                            name,
+                            is_dir: file_type.is_dir(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                parsed.sort_by(|a, b| {
+                    b.is_dir
+                        .cmp(&a.is_dir)
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                });
+                self.files.local_path = path;
+                self.files.local_path_input = self.files.local_path.display().to_string();
+                self.files.local_entries = parsed;
+                self.files.selected_local = None;
+                self.files.error = None;
+            }
+            Err(error) => self.files.status = format!("无法读取目录：{error}"),
+        }
+    }
+
+    fn copy_local_to_device(&mut self, local: PathBuf) {
+        let (Some(adb_path), Some(serial)) = (self.adb_path(), self.active_serial_online()) else {
+            return;
+        };
+        let remote = util::join_remote_path(&self.files.remote_path, &util::file_name(&local));
+        self.files.status = format!("正在复制到手机：{}", util::file_name(&local));
+        self.adb_worker.submit(AdbJob {
+            adb_path,
+            serial,
+            task: AdbTask::Push { local, remote },
+            label: "PUSH:FILES".to_owned(),
+        });
+    }
+
+    fn show_file_properties(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.files.properties.clone() else {
+            return;
+        };
+        let mut close = false;
+        egui::Modal::new(Id::new("file-properties-modal")).show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.heading("属性");
+            match &target {
+                FilePropertyTarget::Local(path) => match std::fs::metadata(path) {
+                    Ok(metadata) => {
+                        ui.label(format!("名称：{}", util::file_name(path)));
+                        ui.add(egui::Label::new(format!("路径：{}", path.display())).wrap());
+                        ui.label(format!(
+                            "类型：{}",
+                            if metadata.is_dir() {
+                                "文件夹"
+                            } else {
+                                "文件"
+                            }
+                        ));
+                        if metadata.is_file() {
+                            ui.label(format!("大小：{}", util::format_bytes(metadata.len())));
+                        }
+                        ui.label(format!("只读：{}", metadata.permissions().readonly()));
+                        if let Ok(modified) = metadata.modified() {
+                            ui.label(format!(
+                                "修改时间：{}",
+                                chrono::DateTime::<chrono::Local>::from(modified)
+                                    .format("%Y-%m-%d %H:%M:%S")
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        ui.label(format!("无法读取属性：{error}"));
+                    }
+                },
+                FilePropertyTarget::Remote { path, entry } => {
+                    ui.label(format!("名称：{}", entry.name));
+                    ui.add(egui::Label::new(format!("路径：{path}")).wrap());
+                    ui.label(format!(
+                        "类型：{}",
+                        if entry.is_dir { "文件夹" } else { "文件" }
+                    ));
+                    if !entry.is_dir {
+                        ui.label(format!("大小：{}", util::format_bytes(entry.size)));
+                    }
+                    ui.label(format!("权限：{}", entry.permission));
+                    ui.label(format!("修改时间：{}", entry.modified));
                 }
             }
+            if ui.button("关闭").clicked() {
+                close = true;
+            }
+        });
+        if close {
+            self.files.properties = None;
         }
     }
 
@@ -4545,29 +4709,6 @@ impl AndroidToolApp {
             ],
             format!("LS:{path}"),
         );
-    }
-
-    fn upload_local_files(&mut self) {
-        let (Some(adb_path), Some(serial)) = (self.adb_path(), self.active_serial_online()) else {
-            return;
-        };
-        if self.files.local_files.is_empty() {
-            return;
-        }
-        let destination = util::normalize_remote_path(&self.files.remote_path);
-        self.files.status = "正在上传…".to_owned();
-        for local in &self.files.local_files {
-            let remote = util::join_remote_path(&destination, &util::file_name(local));
-            self.adb_worker.submit(AdbJob {
-                adb_path: adb_path.clone(),
-                serial: serial.clone(),
-                task: AdbTask::Push {
-                    local: local.clone(),
-                    remote,
-                },
-                label: "PUSH".to_owned(),
-            });
-        }
     }
 
     fn page_settings(&mut self, ui: &mut Ui) {
@@ -5893,7 +6034,7 @@ fn device_picker_card(
 // Fixed 20% transparency (80% opacity) for the gamepad and keyboard controls.
 const OVERLAY_CONTROL_OPACITY: f32 = 0.8;
 const OVERLAY_BACKGROUND_OPACITY: f32 = 0.2;
-const OVERLAY_TOOLBAR_HEIGHT: f32 = 25.0;
+const OVERLAY_TOOLBAR_HEIGHT: f32 = 32.0;
 
 fn overlay_background(color: Color32, hovered: bool) -> Color32 {
     if hovered {
@@ -5945,7 +6086,8 @@ fn gamepad_overlay_size(area: Rect) -> Vec2 {
 
 #[cfg(windows)]
 fn keyboard_overlay_layout(area: Rect, with_gamepad: bool) -> Option<(Vec2, egui::Pos2)> {
-    let height = 16.0 + OVERLAY_TOOLBAR_HEIGHT + 8.0 + crate::keyboard_view::BODY_HEIGHT;
+    // Keep the bottom navigation row clear of the native viewport's clipping edge.
+    let height = 16.0 + OVERLAY_TOOLBAR_HEIGHT + 12.0 + crate::keyboard_view::BODY_HEIGHT + 44.0;
     let width = 380.0_f32.min(area.width() - 16.0);
     if width < 208.0 || area.height() < height + 16.0 {
         return None;
@@ -5983,7 +6125,8 @@ impl OverlayPlacement {
         id: &'static str,
         panel: Color32,
         #[cfg(windows)] native: Option<(isize, &'static str)>,
-        draw: impl FnOnce(&mut Ui, bool),
+        locked: bool,
+        draw: impl FnOnce(&mut Ui, bool) -> Option<Rect>,
     ) {
         let frame = |ui: &mut Ui, bounds: Rect| {
             let hovered = ui
@@ -5998,12 +6141,16 @@ impl OverlayPlacement {
                 hovered
             };
             Frame::new()
-                .fill(overlay_background(panel, hovered))
+                .fill(overlay_background(panel, hovered && !locked))
                 .corner_radius(14)
                 .inner_margin(8)
                 .show(ui, |ui| {
                     ui.set_min_size((bounds.size() - Vec2::splat(16.0)).max(Vec2::ZERO));
-                    draw(ui, hovered);
+                    let unlock = draw(ui, hovered);
+                    #[cfg(windows)]
+                    if let Some((_, title)) = native {
+                        mirror_overlay::set_locked(title, locked, unlock, ctx.pixels_per_point());
+                    }
                 });
         };
         if self.class == egui::ViewportClass::Embedded {
@@ -6033,6 +6180,40 @@ impl OverlayPlacement {
     }
 }
 
+fn overlay_icon_button(ui: &mut Ui, icon: Icon, tooltip: &str, active: bool) -> egui::Response {
+    let colors = theme::palette(ui.ctx());
+    let response = ui.allocate_response(
+        egui::vec2(OVERLAY_TOOLBAR_HEIGHT, OVERLAY_TOOLBAR_HEIGHT),
+        Sense::click(),
+    );
+    let icon_color = if active || response.hovered() {
+        colors.accent
+    } else {
+        colors.text
+    };
+    paint_icon(ui.painter(), response.rect.shrink(7.0), icon, icon_color);
+    response.on_hover_text(tooltip)
+}
+
+fn overlay_link_button(
+    ui: &mut Ui,
+    icon: Icon,
+    linked: bool,
+    connect_tooltip: &str,
+    disconnect_tooltip: &str,
+) -> egui::Response {
+    overlay_icon_button(
+        ui,
+        icon,
+        if linked {
+            disconnect_tooltip
+        } else {
+            connect_tooltip
+        },
+        linked,
+    )
+}
+
 fn overlay_toolbar(
     ui: &mut Ui,
     hovered: bool,
@@ -6040,68 +6221,98 @@ fn overlay_toolbar(
     drag_label: &str,
     position: &mut Option<egui::Pos2>,
     drag_offset: &mut Option<Vec2>,
+    locked: &mut bool,
     buttons: impl FnOnce(&mut Ui),
-) {
+) -> Option<Rect> {
     let colors = theme::palette(ui.ctx());
     let mut builder = egui::UiBuilder::new();
-    if !hovered && drag_offset.is_none() {
+    if !hovered && drag_offset.is_none() && !*locked {
         builder = builder.invisible();
     }
+    let mut unlock_rect = None;
     ui.scope_builder(builder, |ui| {
         ui.spacing_mut().interact_size.y = OVERLAY_TOOLBAR_HEIGHT;
+        ui.spacing_mut().item_spacing.x = 6.0;
         ui.horizontal(|ui| {
-            let (handle, response) =
-                ui.allocate_exact_size(egui::vec2(32.0, OVERLAY_TOOLBAR_HEIGHT), Sense::drag());
+            let (handle, response) = ui.allocate_exact_size(
+                egui::vec2(32.0, OVERLAY_TOOLBAR_HEIGHT),
+                if *locked {
+                    Sense::hover()
+                } else {
+                    Sense::drag()
+                },
+            );
             let response = response
                 .on_hover_text(drag_label)
                 .on_hover_cursor(egui::CursorIcon::Grab);
-            for y in [-5.0, 0.0, 5.0] {
-                for x in [-2.5, 2.5] {
-                    ui.painter().circle_filled(
-                        handle.center() + egui::vec2(x, y),
-                        1.5,
-                        colors.accent,
-                    );
+            if !*locked {
+                for y in [-5.0, 0.0, 5.0] {
+                    for x in [-2.5, 2.5] {
+                        ui.painter().circle_filled(
+                            handle.center() + egui::vec2(x, y),
+                            1.5,
+                            colors.accent,
+                        );
+                    }
                 }
             }
-            if let Some(pointer) = response.interact_pointer_pos() {
-                let embedded = placement.class == egui::ViewportClass::Embedded;
-                let local = if embedded {
-                    pointer - placement.rect.min.to_vec2()
-                } else {
-                    pointer
-                };
-                if response.drag_started() {
-                    *drag_offset = Some(local.to_vec2());
-                }
-                if response.dragged() {
-                    let window_origin = if embedded {
-                        placement.origin
+            if !*locked {
+                if let Some(pointer) = response.interact_pointer_pos() {
+                    let embedded = placement.class == egui::ViewportClass::Embedded;
+                    let local = if embedded {
+                        pointer - placement.rect.min.to_vec2()
                     } else {
-                        ui.input(|i| i.viewport().inner_rect.map(|r| r.min))
-                            .unwrap_or(placement.origin + placement.rect.min.to_vec2())
+                        pointer
                     };
-                    let global = window_origin + pointer.to_vec2();
-                    let travel =
-                        (placement.area.size() - placement.rect.size() - Vec2::splat(16.0))
-                            .max(Vec2::splat(1.0));
-                    let relative = (global
-                        - placement.origin
-                        - drag_offset.unwrap_or(local.to_vec2())
-                        - placement.area.min.to_vec2()
-                        - Vec2::splat(8.0))
-                        / travel;
-                    let relative = relative.clamp(Vec2::ZERO, Vec2::splat(1.0));
-                    *position = Some(egui::pos2(relative.x, relative.y));
-                    ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                    if response.drag_started() {
+                        *drag_offset = Some(local.to_vec2());
+                    }
+                    if response.dragged() {
+                        let window_origin = if embedded {
+                            placement.origin
+                        } else {
+                            ui.input(|i| i.viewport().inner_rect.map(|r| r.min))
+                                .unwrap_or(placement.origin + placement.rect.min.to_vec2())
+                        };
+                        let global = window_origin + pointer.to_vec2();
+                        let travel =
+                            (placement.area.size() - placement.rect.size() - Vec2::splat(16.0))
+                                .max(Vec2::splat(1.0));
+                        let relative = (global
+                            - placement.origin
+                            - drag_offset.unwrap_or(local.to_vec2())
+                            - placement.area.min.to_vec2()
+                            - Vec2::splat(8.0))
+                            / travel;
+                        let relative = relative.clamp(Vec2::ZERO, Vec2::splat(1.0));
+                        *position = Some(egui::pos2(relative.x, relative.y));
+                        ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                }
+                if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+                    *drag_offset = None;
                 }
             }
-            if response.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
-                *drag_offset = None;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), buttons);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let icon = if *locked { Icon::Lock } else { Icon::Unlock };
+                let tooltip = if *locked {
+                    "解锁浮窗"
+                } else {
+                    "锁定浮窗并穿透鼠标"
+                };
+                let unlock = overlay_icon_button(ui, icon, tooltip, *locked);
+                unlock_rect = Some(unlock.rect);
+                if unlock.clicked() {
+                    *locked = !*locked;
+                    ui.ctx().request_repaint();
+                }
+                if !*locked {
+                    buttons(ui);
+                }
+            });
         });
     });
+    unlock_rect
 }
 
 fn form_label(ui: &Ui, text: &str) -> RichText {
@@ -6376,6 +6587,66 @@ fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                 thin,
             );
         }
+        Icon::EyeOff => {
+            painter.add(egui::Shape::line(
+                vec![
+                    center + egui::vec2(-size * 0.34, 0.0),
+                    center + egui::vec2(-size * 0.18, -size * 0.16),
+                    center,
+                    center + egui::vec2(size * 0.18, -size * 0.16),
+                    center + egui::vec2(size * 0.34, 0.0),
+                ],
+                stroke,
+            ));
+            painter.line_segment(
+                [
+                    center + egui::vec2(-size * 0.32, size * 0.30),
+                    center + egui::vec2(size * 0.32, -size * 0.30),
+                ],
+                stroke,
+            );
+        }
+        #[cfg(windows)]
+        Icon::Keyboard => {
+            let body = Rect::from_center_size(center, egui::vec2(size * 0.82, size * 0.58));
+            painter.rect_stroke(body, radius, stroke, egui::StrokeKind::Inside);
+            for x in [-0.21, 0.0, 0.21] {
+                painter.circle_filled(
+                    center + egui::vec2(x * size, -size * 0.10),
+                    size * 0.04,
+                    color,
+                );
+            }
+            painter.line_segment(
+                [
+                    center + egui::vec2(-size * 0.22, size * 0.10),
+                    center + egui::vec2(size * 0.22, size * 0.10),
+                ],
+                thin,
+            );
+        }
+        Icon::Lock | Icon::Unlock => {
+            let body = Rect::from_center_size(
+                center + egui::vec2(0.0, size * 0.12),
+                egui::vec2(size * 0.50, size * 0.38),
+            );
+            painter.rect_stroke(body, radius, stroke, egui::StrokeKind::Inside);
+            let shackle_top = if matches!(icon, Icon::Unlock) {
+                -0.33
+            } else {
+                -0.25
+            };
+            painter.add(egui::Shape::line(
+                vec![
+                    center + egui::vec2(-size * 0.17, size * 0.02),
+                    center + egui::vec2(-size * 0.17, shackle_top * size),
+                    center + egui::vec2(size * 0.17, shackle_top * size),
+                    center + egui::vec2(size * 0.17, size * 0.02),
+                ],
+                stroke,
+            ));
+            painter.circle_filled(center + egui::vec2(0.0, size * 0.12), size * 0.035, color);
+        }
         Icon::Activity => {
             painter.add(egui::Shape::line(
                 vec![
@@ -6422,6 +6693,28 @@ fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                 [
                     center + egui::vec2(size * 0.07, -size * 0.29),
                     center + egui::vec2(-size * 0.07, size * 0.29),
+                ],
+                thin,
+            );
+        }
+        Icon::File => {
+            let body = Rect::from_center_size(
+                center + egui::vec2(0.0, size * 0.02),
+                egui::vec2(size * 0.52, size * 0.70),
+            );
+            painter.rect_stroke(body, radius, stroke, egui::StrokeKind::Inside);
+            painter.add(egui::Shape::line(
+                vec![
+                    body.right_top() - egui::vec2(size * 0.18, 0.0),
+                    body.right_top() - egui::vec2(0.0, size * 0.18),
+                    body.right_top() - egui::vec2(size * 0.18, size * 0.18),
+                ],
+                thin,
+            ));
+            painter.line_segment(
+                [
+                    body.left_center() + egui::vec2(size * 0.12, size * 0.10),
+                    body.right_center() - egui::vec2(size * 0.12, size * 0.10),
                 ],
                 thin,
             );
@@ -6597,6 +6890,196 @@ fn parse_remote_entries(text: &str) -> Vec<RemoteEntry> {
     entries
 }
 
+#[cfg(windows)]
+fn windows_file_icon_rgba(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, GetDIBits, GetObjectW, HBITMAP,
+    };
+    use windows_sys::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+
+    unsafe fn bitmap_bgra(bitmap: HBITMAP) -> Option<(usize, usize, Vec<u8>)> {
+        if bitmap.is_null() {
+            return None;
+        }
+        let mut dimensions = BITMAP::default();
+        if unsafe {
+            GetObjectW(
+                bitmap,
+                size_of::<BITMAP>() as i32,
+                (&mut dimensions as *mut BITMAP).cast::<c_void>(),
+            )
+        } == 0
+        {
+            return None;
+        }
+        let width = usize::try_from(dimensions.bmWidth).ok()?;
+        let height = usize::try_from(dimensions.bmHeight.unsigned_abs()).ok()?;
+        if width == 0 || height == 0 || width > 256 || height > 256 {
+            return None;
+        }
+        let mut pixels = vec![0u8; width.checked_mul(height)?.checked_mul(4)?];
+        let mut info: BITMAPINFO = unsafe { zeroed() };
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        };
+        let dc = unsafe { CreateCompatibleDC(null_mut()) };
+        if dc.is_null() {
+            return None;
+        }
+        let copied = unsafe {
+            GetDIBits(
+                dc,
+                bitmap,
+                0,
+                height as u32,
+                pixels.as_mut_ptr().cast::<c_void>(),
+                &mut info,
+                DIB_RGB_COLORS,
+            )
+        };
+        unsafe { DeleteDC(dc) };
+        (copied == height as i32).then_some((width, height, pixels))
+    }
+
+    let wide_path = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let mut file_info = SHFILEINFOW::default();
+    let result = unsafe {
+        SHGetFileInfoW(
+            wide_path.as_ptr(),
+            0,
+            &mut file_info,
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_SMALLICON,
+        )
+    };
+    if result == 0 || file_info.hIcon.is_null() {
+        return None;
+    }
+
+    let mut icon_info = ICONINFO::default();
+    let got_icon_info = unsafe { GetIconInfo(file_info.hIcon, &mut icon_info) } != 0;
+    let mut output = None;
+    if got_icon_info {
+        let color = unsafe { bitmap_bgra(icon_info.hbmColor) };
+        let mask = unsafe { bitmap_bgra(icon_info.hbmMask) };
+        if let Some((width, height, mut bgra)) = color {
+            let has_alpha = bgra.chunks_exact(4).any(|pixel| pixel[3] != 0);
+            for (index, pixel) in bgra.chunks_exact_mut(4).enumerate() {
+                if !has_alpha {
+                    pixel[3] = mask
+                        .as_ref()
+                        .filter(|(mask_width, mask_height, _)| {
+                            *mask_width == width && *mask_height == height
+                        })
+                        .map(|(_, _, mask_pixels)| {
+                            let mask_pixel = &mask_pixels[index * 4..index * 4 + 3];
+                            if mask_pixel.iter().all(|channel| *channel > 127) {
+                                0
+                            } else {
+                                255
+                            }
+                        })
+                        .unwrap_or(255);
+                }
+                let alpha = u16::from(pixel[3]);
+                if alpha > 0 && alpha < 255 {
+                    for channel in &mut pixel[..3] {
+                        *channel = ((u16::from(*channel) * 255 / alpha).min(255)) as u8;
+                    }
+                }
+                pixel.swap(0, 2);
+            }
+            output = Some((width, height, bgra));
+        }
+        unsafe {
+            if !icon_info.hbmColor.is_null() {
+                DeleteObject(icon_info.hbmColor);
+            }
+            if !icon_info.hbmMask.is_null() {
+                DeleteObject(icon_info.hbmMask);
+            }
+        }
+    }
+    unsafe { DestroyIcon(file_info.hIcon) };
+    output
+}
+
+fn file_entry_row(
+    ui: &mut Ui,
+    name: &str,
+    is_dir: bool,
+    selected: bool,
+    folder_color: Color32,
+    text_color: Color32,
+    selected_color: Color32,
+    native_icon: Option<&TextureHandle>,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), Sense::click());
+    if selected {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(5), selected_color);
+    }
+    let icon_rect = Rect::from_min_size(rect.left_top() + egui::vec2(7.0, 7.0), Vec2::splat(24.0));
+    if let Some(texture) = native_icon.filter(|_| !is_dir) {
+        ui.painter().image(
+            texture.id(),
+            icon_rect,
+            Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        paint_icon(
+            ui.painter(),
+            icon_rect,
+            if is_dir {
+                Icon::Folder
+            } else {
+                file_icon(name)
+            },
+            if is_dir { folder_color } else { text_color },
+        );
+    }
+    ui.painter().text(
+        rect.left_center() + egui::vec2(40.0, -1.0),
+        Align2::LEFT_CENTER,
+        util::truncate_chars(name, 64),
+        FontId::new(11.0, egui::FontFamily::Proportional),
+        if is_dir { folder_color } else { text_color },
+    );
+    response
+}
+
+fn file_icon(name: &str) -> Icon {
+    match Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("apk") | Some("aab") | Some("apks") | Some("xapk") => Icon::Package,
+        Some("json") | Some("xml") | Some("toml") | Some("yaml") | Some("yml") | Some("rs")
+        | Some("java") | Some("kt") | Some("log") | Some("txt") => Icon::Code,
+        _ => Icon::File,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6685,6 +7168,13 @@ mod tests {
             parse_wm_size("Physical size: 1080x2400\nOverride size: 720x1600"),
             Some([1080, 2400])
         );
+    }
+
+    #[test]
+    fn file_extensions_use_specific_icons() {
+        assert_eq!(file_icon("demo.apk"), Icon::Package);
+        assert_eq!(file_icon("settings.json"), Icon::Code);
+        assert_eq!(file_icon("photo.png"), Icon::File);
     }
 
     #[test]
@@ -6944,6 +7434,20 @@ drwxrwx--- 2 root sdcard_rw 4096 2026-11-11 10:20 Download
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn floating_keyboard_host_leaves_clearance_after_bottom_row() {
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0));
+        let (size, position) = keyboard_overlay_layout(area, false).unwrap();
+        let content_bottom =
+            16.0 + OVERLAY_TOOLBAR_HEIGHT + 12.0 + crate::keyboard_view::BODY_HEIGHT;
+        assert!(size.y - content_bottom >= 40.0);
+        assert!(
+            area.shrink(8.0)
+                .contains_rect(floating_overlay_rect(area, size, position))
+        );
+    }
+
     #[test]
     fn floating_gamepad_keeps_device_controls_and_video_size_fixed() {
         for (width, height) in [(800.0, 580.0), (1180.0, 880.0)] {
@@ -6988,7 +7492,6 @@ drwxrwx--- 2 root sdcard_rw 4096 2026-11-11 10:20 Download
                         .unwrap_or_else(|| panic!("missing label: {label}"))
                 };
                 let control = text_position("设备控制");
-                let _ = text_position(if open { "隐藏手柄" } else { "显示手柄" });
                 let video = app.screen.mirror_rect.unwrap();
                 assert!(video.right() < control.x);
                 video_rects.push(video);

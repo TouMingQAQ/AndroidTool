@@ -46,6 +46,13 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
+        #[cfg(windows)]
+        event_loop_builder: Some(Box::new(|event_loop| {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            event_loop.with_msg_hook(|message| unsafe {
+                mirror_window::forward_main_window_key(message)
+            });
+        })),
         ..Default::default()
     };
 
