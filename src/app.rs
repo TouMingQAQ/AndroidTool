@@ -347,11 +347,18 @@ struct InstallQueueItem {
     signing: Option<SigningProfile>,
 }
 
+struct SigningEdit {
+    index: Option<usize>,
+    draft: SigningProfile,
+    error: Option<String>,
+}
+
 #[derive(Default)]
 struct InstallerState {
     selected_signing: Option<String>,
     signing_error: Option<String>,
-    signing_deferred: bool,
+    signing_drawer_open: bool,
+    signing_edit: Option<SigningEdit>,
     queue: VecDeque<InstallQueueItem>,
     session: Option<InstallSession>,
     active_name: Option<String>,
@@ -616,6 +623,9 @@ impl AndroidToolApp {
 
     fn set_page(&mut self, page: Page) {
         if self.page != page {
+            if page != Page::Installer {
+                self.close_signing_drawer();
+            }
             self.page = page;
             self.page_changed_at = Instant::now();
             if page == Page::Files && self.active_serial_online().is_some() {
@@ -985,7 +995,6 @@ impl AndroidToolApp {
             convert_only,
             signing: None,
         });
-        self.installer.signing_deferred = false;
         self.toast(
             format!(
                 "已加入安装队列：{} ({})",
@@ -1114,6 +1123,7 @@ impl AndroidToolApp {
                 }
                 InstallEvent::Finished {
                     success,
+                    cancelled,
                     message,
                     converted,
                 } => {
@@ -1123,12 +1133,16 @@ impl AndroidToolApp {
                     }
                     self.installer.stage = if success {
                         "完成".to_owned()
+                    } else if cancelled {
+                        "已取消".to_owned()
                     } else {
                         "失败".to_owned()
                     };
                     self.installer.logs.push((
                         if success {
                             InstallLogLevel::Success
+                        } else if cancelled {
+                            InstallLogLevel::Warning
                         } else {
                             InstallLogLevel::Error
                         },
@@ -1141,13 +1155,24 @@ impl AndroidToolApp {
                     if self.installer.active_kind == Some(PackageKind::Aab) {
                         self.refresh_apk_library();
                     }
-                    self.toast(message, success);
+                    if !cancelled {
+                        self.toast(message, success);
+                    }
                     finished = true;
                 }
             }
         }
         if finished {
             self.installer.session = None;
+        }
+    }
+
+    fn cancel_queued_install(&mut self, index: usize) {
+        if let Some(item) = self.installer.queue.remove(index) {
+            if index == 0 {
+                self.installer.signing_error = None;
+            }
+            self.toast(format!("已取消：{}", util::file_name(&item.path)), true);
         }
     }
 
@@ -3729,15 +3754,22 @@ impl AndroidToolApp {
         });
 
         ui.add_space(14.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("AAB 转换 / 安装前将逐项确认签名密钥。");
-            if self.installer.signing_deferred && ui.button("选择签名并继续").clicked() {
-                self.installer.signing_deferred = false;
-            }
-            if ui.link("管理签名密钥").clicked() {
-                self.set_page(Page::Settings);
-            }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("安装任务").size(16.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("密钥管理").clicked() {
+                    self.installer.signing_drawer_open = true;
+                }
+            });
         });
+        if self.installer.active_name.is_some() {
+            self.install_task_panel(ui);
+        }
+        if !self.installer.queue.is_empty() {
+            self.install_queue_panel(ui);
+        }
+        ui.add_space(8.0);
+
         let drop_response = Frame::new()
             .fill(Color32::from_rgba_unmultiplied(43, 218, 195, 8))
             .stroke(Stroke::new(1.0, theme::alpha(colors.accent, 0.35)))
@@ -3806,159 +3838,232 @@ impl AndroidToolApp {
 
         ui.add_space(14.0);
         self.apk_library_panel(ui);
+    }
 
-        if !self.installer.queue.is_empty() {
-            ui.add_space(12.0);
-            self.section_title(ui, "等待队列", "按顺序执行");
-            for (index, item) in self.installer.queue.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("{:02}", index + 1))
-                            .monospace()
-                            .size(10.0)
-                            .color(colors.muted),
-                    );
-                    ui.label(
-                        RichText::new(item.kind.label())
-                            .size(10.0)
-                            .color(colors.orange),
-                    );
-                    ui.label(
-                        RichText::new(util::truncate_chars(&util::file_name(&item.path), 46))
-                            .size(11.5),
-                    );
-                    if item.convert_only {
-                        ui.label(RichText::new("仅转换").size(9.0).color(colors.accent));
+    fn install_queue_panel(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
+        let mut cancel = None;
+        self.card_frame(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let hint = if self.installer.session.is_some() {
+                "当前任务结束后依次执行"
+            } else if self
+                .installer
+                .queue
+                .front()
+                .is_some_and(|item| item.kind == PackageKind::Aab && item.signing.is_none())
+            {
+                "等待确认 AAB 签名密钥"
+            } else {
+                "等待设备与 ADB 就绪"
+            };
+            self.section_title(ui, "等待队列", hint);
+            ScrollArea::vertical()
+                .id_salt("install-queue")
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    for (index, item) in self.installer.queue.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            self.status_chip(ui, item.kind.label(), colors.orange);
+                            if item.convert_only {
+                                ui.label(RichText::new("仅转换").size(10.0).color(colors.muted));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("取消").clicked() {
+                                    cancel = Some(index);
+                                }
+                                ui.add(egui::Label::new(util::file_name(&item.path)).truncate())
+                                    .on_hover_text(item.path.display().to_string());
+                            });
+                        });
                     }
                 });
-            }
+        });
+        if let Some(index) = cancel {
+            self.cancel_queued_install(index);
         }
+    }
 
-        if self.installer.session.is_some()
-            || !self.installer.stage.is_empty()
-            || !self.installer.logs.is_empty()
-        {
-            ui.add_space(14.0);
-            self.card_frame(ui).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(
-                            self.installer
-                                .active_name
-                                .clone()
-                                .unwrap_or_else(|| "安装任务".to_owned()),
-                        )
-                        .size(14.0)
-                        .strong(),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.installer.active_convert_only {
-                            self.status_chip(ui, "AAB → APK", colors.accent);
-                        } else {
-                            self.status_chip(ui, "安装", colors.orange);
-                        }
-                    });
-                });
-                ui.add(
-                    ProgressBar::new(self.installer.progress)
-                        .text(format!(
-                            "{}  ·  {:>3.0}%",
-                            self.installer.stage,
-                            self.installer.progress * 100.0
-                        ))
-                        .animate(true)
-                        .fill(colors.accent_dark),
-                );
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("实时日志").size(11.0).strong());
-                    ui.label(
-                        RichText::new(format!("{} 条", self.installer.logs.len()))
-                            .size(10.0)
-                            .color(colors.muted),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.checkbox(&mut self.installer.log_auto_scroll, "自动滚动");
-                        if ui.small_button("清空").clicked() {
-                            self.installer.logs.clear();
-                        }
-                        if ui.small_button("复制").clicked() {
-                            let text = self
-                                .installer
-                                .logs
-                                .iter()
-                                .map(|(_, time, line)| format!("[{time}] {line}"))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            ui.ctx().copy_text(text);
-                        }
-                    });
-                });
-                let stages = if self.installer.active_kind == Some(PackageKind::Aab) {
-                    let mut steps = vec![("检查", 0.04), ("bundletool", 0.12), ("提取 APK", 0.72)];
-                    if !self.installer.active_convert_only {
-                        steps.push(("安装", 0.78));
-                    }
-                    steps.push(("完成", 1.0));
-                    steps
+    fn install_task_panel(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
+        self.card_frame(ui).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let name = self.installer.active_name.as_deref().unwrap_or("安装任务");
+                if self.installer.active_convert_only {
+                    self.status_chip(ui, "AAB → APK", colors.accent);
                 } else {
-                    vec![("检查", 0.04), ("安装", 0.78), ("完成", 1.0)]
+                    self.status_chip(ui, "安装", colors.orange);
+                }
+                ui.add(egui::Label::new(RichText::new(name).size(14.0).strong()).truncate())
+                    .on_hover_text(name);
+            });
+            let mut status = self.installer.stage.as_str();
+            let mut animate = false;
+            let mut progress_color = if self.installer.last_success {
+                colors.green
+            } else {
+                colors.accent_dark
+            };
+            if let Some(session) = &self.installer.session {
+                let control = session.control();
+                let cancelled = control.is_cancelled();
+                let pause_requested = control.pause_requested();
+                let paused = control.is_paused();
+                animate = !cancelled && !pause_requested && !paused;
+                if !animate {
+                    progress_color = colors.orange;
+                }
+                status = if cancelled {
+                    "正在取消…"
+                } else if paused && pause_requested {
+                    "已暂停"
+                } else if pause_requested {
+                    "正在暂停…"
+                } else if paused {
+                    "正在继续…"
+                } else {
+                    status
                 };
                 ui.horizontal_wrapped(|ui| {
-                    for (index, (label, threshold)) in stages.iter().enumerate() {
-                        let completed = stages
-                            .get(index + 1)
-                            .is_some_and(|(_, next)| self.installer.progress >= *next)
-                            || (index + 1 == stages.len() && self.installer.last_success);
-                        let active = !completed && self.installer.progress >= *threshold;
-                        let color = if completed {
-                            colors.green
-                        } else if active {
-                            colors.accent
-                        } else {
-                            colors.muted
-                        };
-                        ui.label(RichText::new(format!("● {label}")).size(10.0).color(color));
+                    if ui
+                        .add_enabled(
+                            !cancelled,
+                            egui::Button::new(if pause_requested { "继续" } else { "暂停" }),
+                        )
+                        .clicked()
+                    {
+                        control.request_pause(!pause_requested);
+                    }
+                    if ui
+                        .add_enabled(!cancelled, egui::Button::new("取消任务"))
+                        .on_hover_text("已经提交到 Android 的安装可能继续完成，取消不会卸载应用。")
+                        .clicked()
+                    {
+                        control.cancel();
+                    }
+                    if !animate && !cancelled {
+                        ui.label(
+                            RichText::new(&self.installer.stage)
+                                .size(10.5)
+                                .color(colors.muted),
+                        );
                     }
                 });
-                ScrollArea::vertical()
-                    .id_salt("installer-log")
-                    .max_height(160.0)
-                    .stick_to_bottom(self.installer.log_auto_scroll)
-                    .show(ui, |ui| {
-                        for (level, time, line) in &self.installer.logs {
-                            let (marker, color) = match level {
-                                InstallLogLevel::Step => ("›", colors.accent),
-                                InstallLogLevel::Success => ("✓", colors.green),
-                                InstallLogLevel::Warning => ("!", colors.orange),
-                                InstallLogLevel::Error => ("×", colors.red),
-                                InstallLogLevel::Output => ("·", colors.muted),
-                            };
-                            ui.label(
-                                RichText::new(format!("{time} {marker} {line}"))
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(color),
-                            );
-                        }
-                    });
-                if let Some(path) = self.installer.converted.as_ref() {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("APK").size(10.0).color(colors.accent));
+            } else if status == "已取消" {
+                progress_color = colors.orange;
+            } else if status == "失败" {
+                progress_color = colors.red;
+            }
+            ui.add(
+                ProgressBar::new(self.installer.progress)
+                    .text(format!(
+                        "{status}  ·  {:>3.0}%",
+                        self.installer.progress * 100.0
+                    ))
+                    .animate(animate)
+                    .fill(progress_color),
+            );
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("实时日志").size(11.0).strong());
+                ui.label(
+                    RichText::new(format!("{} 条", self.installer.logs.len()))
+                        .size(10.0)
+                        .color(colors.muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.checkbox(&mut self.installer.log_auto_scroll, "自动滚动");
+                    if ui.small_button("清空").clicked() {
+                        self.installer.logs.clear();
+                    }
+                    if ui.small_button("复制").clicked() {
+                        let text = self
+                            .installer
+                            .logs
+                            .iter()
+                            .map(|(_, time, line)| format!("[{time}] {line}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ui.ctx().copy_text(text);
+                    }
+                });
+            });
+            let stages = if self.installer.active_kind == Some(PackageKind::Aab) {
+                let mut steps = vec![
+                    ("检查", 0.04),
+                    ("bundletool", 0.12),
+                    ("提取 APK", 0.72),
+                    ("签名", 0.74),
+                ];
+                if !self.installer.active_convert_only {
+                    steps.push(("安装", 0.78));
+                }
+                steps.push(("完成", 1.0));
+                steps
+            } else if self.installer.active_kind == Some(PackageKind::Apks) {
+                vec![("检查", 0.04), ("安装", 0.35), ("完成", 1.0)]
+            } else {
+                vec![("检查", 0.04), ("安装", 0.78), ("完成", 1.0)]
+            };
+            ui.horizontal_wrapped(|ui| {
+                for (index, (label, threshold)) in stages.iter().enumerate() {
+                    let completed = stages
+                        .get(index + 1)
+                        .is_some_and(|(_, next)| self.installer.progress >= *next)
+                        || (index + 1 == stages.len() && self.installer.last_success);
+                    let active = !completed && self.installer.progress >= *threshold;
+                    let color = if completed {
+                        colors.green
+                    } else if active {
+                        colors.accent
+                    } else {
+                        colors.muted
+                    };
+                    ui.label(RichText::new(format!("● {label}")).size(10.0).color(color));
+                }
+            });
+            ScrollArea::vertical()
+                .id_salt("installer-log")
+                .max_height(160.0)
+                .stick_to_bottom(self.installer.log_auto_scroll)
+                .show(ui, |ui| {
+                    for (level, time, line) in &self.installer.logs {
+                        let (marker, color) = match level {
+                            InstallLogLevel::Step => ("›", colors.accent),
+                            InstallLogLevel::Success => ("✓", colors.green),
+                            InstallLogLevel::Warning => ("!", colors.orange),
+                            InstallLogLevel::Error => ("×", colors.red),
+                            InstallLogLevel::Output => ("·", colors.muted),
+                        };
                         ui.label(
-                            RichText::new(path.display().to_string())
+                            RichText::new(format!("{time} {marker} {line}"))
+                                .monospace()
+                                .size(10.5)
+                                .color(color),
+                        );
+                    }
+                });
+            if let Some(path) = self.installer.converted.as_ref() {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.link("打开目录").clicked() {
+                        if let Some(parent) = path.parent() {
+                            util::open_folder(parent);
+                        }
+                    }
+                    ui.label(RichText::new("生成的 APK").size(10.0).color(colors.accent));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(util::file_name(path))
                                 .monospace()
                                 .size(10.0)
                                 .color(colors.muted),
-                        );
-                        if ui.link("打开目录").clicked() {
-                            if let Some(parent) = path.parent() {
-                                util::open_folder(parent);
-                            }
-                        }
-                    });
-                }
-            });
-        }
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(path.display().to_string());
+                });
+            }
+        });
     }
 
     fn apk_library_panel(&mut self, ui: &mut Ui) {
@@ -4716,7 +4821,6 @@ impl AndroidToolApp {
         ui.set_max_width(ui.available_width().min(1100.0));
         self.settings_mcp(ui);
         ui.add_space(12.0);
-        self.settings_signing(ui);
         ui.add_space(12.0);
         self.card_frame(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -5021,66 +5125,292 @@ impl AndroidToolApp {
         });
     }
 
-    fn settings_signing(&mut self, ui: &mut Ui) {
-        let colors = theme::palette(ui.ctx());
-        let mut changed = false;
-        let mut remove = None;
-        self.card_frame(ui).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("AAB 签名密钥").size(15.0).strong());
-                ui.label(RichText::new("密码仅在本次运行中保留").size(10.5).color(colors.muted));
-            });
-            if self.installer.signing_deferred && ui.button("返回待签名任务").clicked() {
-                self.installer.signing_deferred = false;
-            }
-            ui.add(egui::Label::new(RichText::new("转换后 APK 的签名必须与设备上已安装应用的签名一致，才能覆盖安装。Play 应用签名密钥可能不同于上传密钥。")
-                .size(10.5).color(colors.muted)).wrap());
-            if self.config.signing_profiles.is_empty() {
-                ui.label(RichText::new("尚未配置密钥").color(colors.muted));
-            }
-            for (index, profile) in self.config.signing_profiles.iter_mut().enumerate() {
-                ui.push_id(&profile.id.clone(), |ui| {
-                    ui.separator();
-                    ui.label("名称");
-                    changed |= ui.add_sized([(ui.available_width() - 12.0).max(40.0), 28.0], TextEdit::singleline(&mut profile.name).hint_text("例如：生产环境")).changed();
-                    ui.label("密钥别名（Key alias）");
-                    changed |= ui.add_sized([(ui.available_width() - 12.0).max(40.0), 28.0], TextEdit::singleline(&mut profile.key_alias)).changed();
-                    ui.horizontal(|ui| {
-                        ui.label("密钥文件");
-                        let width = (ui.available_width() - 110.0).max(40.0);
-                        changed |= ui.add_sized([width, 28.0], TextEdit::singleline(&mut profile.keystore_path).hint_text(".jks / .keystore / .p12")).changed();
-                        if ui.button("选择文件").clicked() {
-                            if let Some(path) = rfd::FileDialog::new().add_filter("Keystore", &["jks", "keystore", "p12", "pfx"]).pick_file() {
-                                profile.keystore_path = util::portable_path(&path);
-                                changed = true;
-                            }
-                        }
-                    });
-                    ui.label("Keystore 密码");
-                    ui.add_sized([(ui.available_width() - 12.0).max(40.0), 28.0], TextEdit::singleline(&mut profile.store_password).password(true));
-                    ui.label("密钥密码（留空则与 Keystore 密码相同）");
-                    ui.add_sized([(ui.available_width() - 12.0).max(40.0), 28.0], TextEdit::singleline(&mut profile.key_password).password(true));
-                    if ui.button("删除此密钥配置").clicked() { remove = Some(index); }
-                });
-            }
-            ui.add_space(5.0);
-            if ui.button("添加密钥").clicked() {
-                let id = format!("{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default());
-                self.config.signing_profiles.push(SigningProfile { id, ..Default::default() });
-                changed = true;
-            }
-        });
-        if let Some(index) = remove {
-            self.config.signing_profiles.remove(index);
-            changed = true;
+    fn close_signing_drawer(&mut self) {
+        self.installer.signing_drawer_open = false;
+        self.installer.signing_edit = None;
+    }
+
+    fn show_signing_drawer(&mut self, ctx: &egui::Context) {
+        if !self.installer.signing_drawer_open {
+            return;
         }
-        if changed {
-            self.mark_config_dirty();
+        let colors = theme::palette(ctx);
+        let bounds = ctx.content_rect();
+        let width = bounds.width().min(408.0);
+        let id = Id::new("installer-signing-drawer");
+        let area = egui::Area::new(id)
+            .kind(egui::UiKind::Modal)
+            .order(Order::Foreground)
+            .sense(Sense::hover())
+            .default_size(egui::vec2(width, bounds.height()))
+            .constrain(false)
+            .fixed_pos(egui::pos2(bounds.right() - width, bounds.top()));
+        let response = egui::Modal::new(id)
+            .area(area)
+            .frame(Frame::new().fill(colors.panel).inner_margin(16))
+            .show(ctx, |ui| {
+                ui.set_width((width - 32.0).max(0.0));
+                ui.set_height((bounds.height() - 32.0).max(0.0));
+                let mut close = false;
+                ui.horizontal(|ui| {
+                    ui.heading("签名密钥");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = ui.button("关闭").clicked();
+                    });
+                });
+                ui.separator();
+                if self.installer.signing_edit.is_some() {
+                    self.signing_editor(ui);
+                } else {
+                    self.signing_list(ui);
+                }
+                close
+            });
+        if response.inner || response.should_close() {
+            self.close_signing_drawer();
+        }
+    }
+
+    fn signing_list(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
+        let mut edit = None;
+        let mut remove = None;
+        ScrollArea::vertical()
+            .id_salt("signing-profile-list")
+            .max_height((ui.available_height() - 64.0).max(0.0))
+            .show(ui, |ui| {
+                if self.config.signing_profiles.is_empty() {
+                    ui.add_space(16.0);
+                    ui.label(RichText::new("还没有签名密钥").color(colors.muted));
+                    ui.label(
+                        RichText::new("添加配置后即可用于 AAB 转换与安装。")
+                            .size(10.5)
+                            .color(colors.muted),
+                    );
+                }
+                for (index, profile) in self.config.signing_profiles.iter().enumerate() {
+                    let name = if profile.name.trim().is_empty() {
+                        "未命名密钥"
+                    } else {
+                        &profile.name
+                    };
+                    self.card_frame(ui).show(ui, |ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("删除").clicked() {
+                                remove = Some(index);
+                            }
+                            if ui.button("配置").clicked() {
+                                edit = Some(SigningEdit {
+                                    index: Some(index),
+                                    draft: profile.clone(),
+                                    error: None,
+                                });
+                            }
+                            ui.add(egui::Label::new(RichText::new(name).strong()).truncate())
+                                .on_hover_text(name);
+                        });
+                        let alias = if profile.key_alias.trim().is_empty() {
+                            "尚未设置别名"
+                        } else {
+                            &profile.key_alias
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(alias).size(10.5).color(colors.muted))
+                                .truncate(),
+                        )
+                        .on_hover_text(alias);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&profile.keystore_path)
+                                    .size(9.5)
+                                    .color(colors.muted),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&profile.keystore_path);
+                    });
+                    ui.add_space(5.0);
+                }
+            });
+        if ui.button("＋ 添加密钥").clicked() {
+            let id = format!(
+                "{}-{}",
+                std::process::id(),
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            );
+            edit = Some(SigningEdit {
+                index: None,
+                draft: SigningProfile {
+                    id,
+                    ..Default::default()
+                },
+                error: None,
+            });
+        }
+        if let Some(index) = remove {
+            let profile = &self.config.signing_profiles[index];
+            let confirm = rfd::MessageDialog::new()
+                .set_title("删除密钥配置")
+                .set_description(format!(
+                    "删除「{}」的配置？不会删除 Keystore 文件。",
+                    profile.name
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if confirm == rfd::MessageDialogResult::Yes {
+                let mut config = self.config.clone();
+                let removed = config.signing_profiles.remove(index);
+                match self.save_signing_config(config) {
+                    Ok(()) => {
+                        self.invalidate_signing(&removed.id);
+                        if self.installer.selected_signing.as_deref() == Some(removed.id.as_str()) {
+                            self.installer.selected_signing = None;
+                        }
+                    }
+                    Err(error) => self.toast(error, false),
+                }
+            }
+        }
+        if let Some(edit) = edit {
+            self.installer.signing_edit = Some(edit);
+        }
+    }
+
+    fn signing_editor(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
+        let mut browse = false;
+        let mut back = false;
+        let mut save = false;
+        if let Some(form) = self.installer.signing_edit.as_mut() {
+            ui.horizontal(|ui| {
+                back = ui.button("‹ 返回列表").clicked();
+                ui.label(RichText::new("配置密钥").strong());
+            });
+            ui.separator();
+            ScrollArea::vertical()
+                .id_salt("signing-profile-editor")
+                .max_height((ui.available_height() - 68.0).max(0.0))
+                .show(ui, |ui| {
+                    ui.label("名称");
+                    ui.add(
+                        TextEdit::singleline(&mut form.draft.name)
+                            .hint_text("例如：生产环境")
+                            .desired_width(ui.available_width()),
+                    );
+                    ui.label("Keystore 文件");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        browse = ui.button("浏览…").clicked();
+                        ui.add(
+                            TextEdit::singleline(&mut form.draft.keystore_path)
+                                .hint_text(".jks / .keystore / .p12")
+                                .desired_width(f32::INFINITY)
+                                .horizontal_align(Align::Min),
+                        );
+                    });
+                    ui.label("密钥别名（Key alias）");
+                    ui.add(
+                        TextEdit::singleline(&mut form.draft.key_alias)
+                            .desired_width(ui.available_width()),
+                    );
+                    ui.label("Keystore 密码");
+                    ui.add(
+                        TextEdit::singleline(&mut form.draft.store_password)
+                            .password(true)
+                            .desired_width(ui.available_width()),
+                    );
+                    ui.label("密钥密码（留空则与 Keystore 密码相同）");
+                    ui.add(
+                        TextEdit::singleline(&mut form.draft.key_password)
+                            .password(true)
+                            .desired_width(ui.available_width()),
+                    );
+                    if let Some(error) = &form.error {
+                        ui.colored_label(colors.red, error);
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("密码仅在本次运行中保留，不写入 JSON。")
+                            .size(10.5)
+                            .color(colors.muted),
+                    );
+                });
+            ui.separator();
+            save = ui.button("保存配置").clicked();
+        }
+        if browse {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Keystore", &["jks", "keystore", "p12", "pfx"])
+                .pick_file()
+            {
+                if let Some(form) = self.installer.signing_edit.as_mut() {
+                    form.draft.keystore_path = util::portable_path(&path);
+                }
+            }
+        }
+        if back {
+            self.installer.signing_edit = None;
+        }
+        if save {
+            if let Err(error) = self.commit_signing_edit() {
+                if let Some(form) = self.installer.signing_edit.as_mut() {
+                    form.error = Some(error);
+                }
+            }
+        }
+    }
+
+    fn commit_signing_edit(&mut self) -> Result<(), String> {
+        let Some(form) = self.installer.signing_edit.as_ref() else {
+            return Ok(());
+        };
+        let mut profile = form.draft.clone();
+        profile.name = profile.name.trim().to_owned();
+        profile.keystore_path = profile.keystore_path.trim().to_owned();
+        profile.key_alias = profile.key_alias.trim().to_owned();
+        if profile.name.is_empty() {
+            return Err("请输入密钥名称".into());
+        }
+        profile.validate_configuration()?;
+        let mut config = self.config.clone();
+        let id = profile.id.clone();
+        if let Some(index) = form.index {
+            config.signing_profiles[index] = profile;
+        } else {
+            config.signing_profiles.push(profile);
+        }
+        self.save_signing_config(config)?;
+        self.invalidate_signing(&id);
+        self.installer.selected_signing = Some(id);
+        self.installer.signing_edit = None;
+        Ok(())
+    }
+
+    fn save_signing_config(&mut self, config: AppConfig) -> Result<(), String> {
+        config.save()?;
+        self.config = config;
+        self.config_dirty = false;
+        self.config_status = format!("已保存 · {}", util::settings_path().display());
+        Ok(())
+    }
+
+    fn invalidate_signing(&mut self, id: &str) {
+        for item in &mut self.installer.queue {
+            if item
+                .signing
+                .as_ref()
+                .is_some_and(|profile| profile.id == id)
+            {
+                item.signing = None;
+            }
+        }
+        if let Some(service) = &self.mcp {
+            service.revoke_profile(id);
         }
     }
 
     fn show_signing_modal(&mut self, ctx: &egui::Context) {
-        if self.installer.signing_deferred
+        if self.page != Page::Installer
+            || self.installer.signing_drawer_open
             || self.installer.session.is_some()
             || !self
                 .installer
@@ -5149,13 +5479,10 @@ impl AndroidToolApp {
             }
         }
         if cancel {
-            self.installer.queue.pop_front();
-            self.installer.signing_error = None;
+            self.cancel_queued_install(0);
         }
         if manage {
-            // Keep the task queued while the user edits profiles.
-            self.set_page(Page::Settings);
-            self.installer.signing_deferred = true;
+            self.installer.signing_drawer_open = true;
             self.installer.signing_error = None;
         }
     }
@@ -5940,8 +6267,12 @@ impl eframe::App for AndroidToolApp {
         self.show_performance_overlay(ctx);
         self.send_gamepad_state();
         self.show_wireless_modal(ctx);
-        self.show_signing_modal(ctx);
         self.show_drop_overlay(ctx);
+        if self.installer.signing_drawer_open {
+            self.show_signing_drawer(ctx);
+        } else {
+            self.show_signing_modal(ctx);
+        }
         self.show_toasts(ctx);
     }
 }
@@ -7337,7 +7668,7 @@ drwxrwx--- 2 root sdcard_rw 4096 2026-11-11 10:20 Download
     }
 
     #[test]
-    fn signing_settings_layout_fits_multiple_profiles_and_long_paths() {
+    fn signing_drawer_layout_fits_multiple_profiles_and_long_paths() {
         for width in [520.0, 720.0, 1000.0] {
             let ctx = egui::Context::default();
             theme::setup(&ctx);
@@ -7358,17 +7689,13 @@ drwxrwx--- 2 root sdcard_rw 4096 2026-11-11 10:20 Download
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let limit = ui.max_rect();
-                    app.settings_signing(ui);
-                    assert!(
-                        ui.min_rect().right() <= limit.right() + 1.0,
-                        "width {width}: {:?} vs {limit:?}",
-                        ui.min_rect()
-                    );
-                });
-            });
+            app.installer.signing_drawer_open = true;
+            let _ = ctx.run(input, |ctx| app.show_signing_drawer(ctx));
+            let rect = ctx
+                .memory(|memory| memory.area_rect(Id::new("installer-signing-drawer")))
+                .unwrap();
+            assert!((rect.right() - width).abs() <= 1.0, "{rect:?} at {width}");
+            assert!(rect.width() <= 409.0, "{rect:?}");
         }
     }
 

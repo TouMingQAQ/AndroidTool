@@ -1,7 +1,8 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -140,18 +141,116 @@ pub fn run_cancellable_limited(
     })
 }
 
+pub const TASK_CANCELLED: &str = "操作已取消";
+
+#[derive(Default)]
+pub struct TaskControl {
+    stop: AtomicBool,
+    external_stop: Option<Arc<AtomicBool>>,
+    pause: AtomicBool,
+    paused: AtomicBool,
+}
+
+impl TaskControl {
+    pub fn new(external_stop: Option<Arc<AtomicBool>>) -> Self {
+        Self {
+            external_stop,
+            ..Self::default()
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+            || self
+                .external_stop
+                .as_ref()
+                .is_some_and(|stop| stop.load(Ordering::Relaxed))
+    }
+
+    pub fn request_pause(&self, pause: bool) {
+        self.pause.store(pause, Ordering::Relaxed);
+    }
+
+    pub fn pause_requested(&self) -> bool {
+        self.pause.load(Ordering::Relaxed)
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn checkpoint(&self) -> Result<(), String> {
+        while self.pause_requested() && !self.is_cancelled() {
+            self.paused.store(true, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(30));
+        }
+        self.paused.store(false, Ordering::Relaxed);
+        if self.is_cancelled() {
+            Err(TASK_CANCELLED.to_owned())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn set_process_paused(child: &Child, pause: bool) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSuspendProcess(process: HANDLE) -> i32;
+        fn NtResumeProcess(process: HANDLE) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+
+    let handle = child.as_raw_handle();
+    let status = unsafe {
+        if pause {
+            NtSuspendProcess(handle)
+        } else {
+            NtResumeProcess(handle)
+        }
+    };
+    if status >= 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(unsafe {
+            RtlNtStatusToDosError(status) as i32
+        }))
+    }
+}
+
+#[cfg(unix)]
+fn set_process_paused(child: &Child, pause: bool) -> std::io::Result<()> {
+    let signal = if pause { libc::SIGSTOP } else { libc::SIGCONT };
+    if unsafe { libc::kill(-(child.id() as libc::pid_t), signal) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 pub fn run_streaming_limited<F>(
     command: &mut Command,
     timeout: Duration,
-    stop: &AtomicBool,
+    control: &TaskControl,
     limit: usize,
     mut on_line: F,
 ) -> Result<Output, String>
 where
     F: FnMut(bool, String),
 {
-    if stop.load(Ordering::Relaxed) {
-        return Err("操作已取消".to_owned());
+    control.checkpoint()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
     }
     let mut child = command
         .stdin(Stdio::null())
@@ -188,12 +287,46 @@ where
 
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
-    let started = Instant::now();
-    let mut reader_done = [false; 2];
+    let mut started = Instant::now();
+    let mut suspended_at: Option<Instant> = None;
+    let mut reader_done = false;
     let mut exited = None;
     let result = loop {
-        if stop.load(Ordering::Relaxed) {
-            break Err("操作已取消".to_owned());
+        if control.is_cancelled() {
+            break Err(TASK_CANCELLED.to_owned());
+        }
+        if exited.is_none() {
+            match child.try_wait() {
+                Ok(status) => exited = status,
+                Err(error) => break Err(format!("无法读取命令进程状态: {error}")),
+            }
+        }
+        if control.pause_requested() {
+            if suspended_at.is_none() {
+                if exited.is_none() {
+                    if let Err(error) = set_process_paused(&child, true) {
+                        match child.try_wait() {
+                            Ok(Some(status)) => exited = Some(status),
+                            _ => break Err(format!("无法暂停命令: {error}")),
+                        }
+                    }
+                }
+                suspended_at = Some(Instant::now());
+                control.paused.store(true, Ordering::Relaxed);
+            }
+            thread::sleep(Duration::from_millis(30));
+            continue;
+        } else if let Some(paused_at) = suspended_at.take() {
+            if exited.is_none() {
+                if let Err(error) = set_process_paused(&child, false) {
+                    match child.try_wait() {
+                        Ok(Some(status)) => exited = Some(status),
+                        _ => break Err(format!("无法继续命令: {error}")),
+                    }
+                }
+            }
+            started += paused_at.elapsed();
+            control.paused.store(false, Ordering::Relaxed);
         }
         if started.elapsed() >= timeout {
             break Err(format!("命令超时（{} 秒）", timeout.as_secs()));
@@ -224,16 +357,14 @@ where
             }
             Ok((_, Err(error))) => break Err(format!("读取命令输出失败: {error}")),
             Err(RecvTimeoutError::Disconnected) => {
-                reader_done = [true; 2];
+                reader_done = true;
+                if exited.is_none() {
+                    thread::sleep(Duration::from_millis(30));
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
-        match child.try_wait() {
-            Ok(Some(status)) => exited = Some(status),
-            Ok(None) => {}
-            Err(error) => break Err(format!("无法读取命令进程状态: {error}")),
-        }
-        if reader_done == [true; 2] {
+        if reader_done {
             if let Some(status) = exited {
                 break Ok(Output {
                     status,
@@ -243,7 +374,12 @@ where
             }
         }
     };
+    control.paused.store(false, Ordering::Relaxed);
     if result.is_err() {
+        #[cfg(unix)]
+        {
+            unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+        }
         #[cfg(windows)]
         {
             let _ = self::command("taskkill.exe")
@@ -254,6 +390,7 @@ where
         }
         let _ = child.kill();
         let _ = child.wait();
+        return result;
     }
     let _ = stdout_reader.join();
     let _ = stderr_reader.join();
@@ -573,6 +710,16 @@ mod tests {
                 println!("stdout one");
                 eprintln!("stderr one");
             }
+            Ok("gate") => {
+                let gate = PathBuf::from(std::env::var_os("ANDROIDTOOL_FIXTURE_GATE").unwrap());
+                println!("gate ready");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !gate.exists() {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(10));
+                }
+                fs::write(gate.with_extension("done"), b"done").unwrap();
+            }
             _ => {}
         }
     }
@@ -635,7 +782,7 @@ mod tests {
         let output = run_streaming_limited(
             &mut fixture_command("lines"),
             Duration::from_secs(5),
-            &AtomicBool::new(false),
+            &TaskControl::default(),
             1024,
             |stderr, line| lines.push((stderr, line)),
         )
@@ -654,11 +801,63 @@ mod tests {
     }
 
     #[test]
+    fn streaming_command_suspends_and_can_resume_or_cancel() {
+        for cancel in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let gate = directory.path().join("gate");
+            let completed = gate.with_extension("done");
+            let control = TaskControl::default();
+            let mut command = fixture_command("gate");
+            command.env("ANDROIDTOOL_FIXTURE_GATE", &gate);
+            thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    run_streaming_limited(
+                        &mut command,
+                        Duration::from_secs(5),
+                        &control,
+                        1024,
+                        |_, line| {
+                            if line.contains("gate ready") {
+                                control.request_pause(true);
+                            }
+                        },
+                    )
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !control.is_paused() && !worker.is_finished() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                let acknowledged = control.is_paused();
+                let gate_written = fs::write(&gate, b"go");
+                thread::sleep(Duration::from_millis(200));
+                let completed_while_paused = completed.exists();
+                if cancel {
+                    control.cancel();
+                } else {
+                    control.request_pause(false);
+                }
+                let result = worker.join().unwrap();
+                gate_written.unwrap();
+                assert!(acknowledged, "pause was not acknowledged: {result:?}");
+                assert!(!completed_while_paused, "the child advanced while paused");
+                assert!(!control.is_paused());
+                if cancel {
+                    assert_eq!(result.unwrap_err(), TASK_CANCELLED);
+                    assert!(!completed.exists());
+                } else {
+                    assert!(result.unwrap().status.success());
+                    assert!(completed.exists());
+                }
+            });
+        }
+    }
+
+    #[test]
     fn streaming_command_keeps_output_larger_than_individual_lines_under_limit() {
         let output = run_streaming_limited(
             &mut fixture_command("output"),
             Duration::from_secs(5),
-            &AtomicBool::new(false),
+            &TaskControl::default(),
             300_000,
             |_, _| {},
         )

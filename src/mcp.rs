@@ -229,6 +229,12 @@ impl McpService {
     pub fn revoke(&self) {
         self.shared.signing.lock().take();
     }
+    pub fn revoke_profile(&self, id: &str) {
+        let mut signing = self.shared.signing.lock();
+        if signing.as_ref().is_some_and(|profile| profile.id == id) {
+            signing.take();
+        }
+    }
     pub fn authorized_name(&self) -> Option<String> {
         self.shared.signing.lock().as_ref().map(|p| p.name.clone())
     }
@@ -970,6 +976,7 @@ fn start_install(
                     InstallEvent::Converted(path) => op.converted = Some(path),
                     InstallEvent::Finished {
                         success,
+                        cancelled,
                         message,
                         converted,
                     } => {
@@ -982,7 +989,14 @@ fn start_install(
                         if converted.is_some() {
                             op.converted = converted;
                         }
-                        op.stage = if success { "完成" } else { "失败或取消" }.into();
+                        op.stage = if success {
+                            "完成"
+                        } else if cancelled {
+                            "已取消"
+                        } else {
+                            "失败"
+                        }
+                        .into();
                         break;
                     }
                 }

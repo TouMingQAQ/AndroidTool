@@ -11,7 +11,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use zip::ZipArchive;
 
 use crate::config::SigningProfile;
-use crate::util;
+use crate::util::{self, TASK_CANCELLED, TaskControl};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageKind {
@@ -73,6 +73,7 @@ pub enum InstallEvent {
     Converted(PathBuf),
     Finished {
         success: bool,
+        cancelled: bool,
         message: String,
         converted: Option<PathBuf>,
     },
@@ -89,17 +90,30 @@ pub enum InstallLogLevel {
 
 pub struct InstallSession {
     receiver: Receiver<InstallEvent>,
+    control: Arc<TaskControl>,
 }
 
 impl InstallSession {
-    pub fn start(request: InstallRequest) -> Self {
+    pub fn start(mut request: InstallRequest) -> Self {
         let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || run_install(request, sender));
-        Self { receiver }
+        let control = Arc::new(TaskControl::new(request.cancel.take()));
+        let worker_control = Arc::clone(&control);
+        thread::spawn(move || run_install(request, &worker_control, sender));
+        Self { receiver, control }
+    }
+
+    pub fn control(&self) -> &TaskControl {
+        &self.control
     }
 
     pub fn try_recv(&self) -> Option<InstallEvent> {
         self.receiver.try_recv().ok()
+    }
+}
+
+impl Drop for InstallSession {
+    fn drop(&mut self) {
+        self.control.cancel();
     }
 }
 
@@ -112,8 +126,8 @@ pub fn converted_output_path(package: &Path) -> PathBuf {
     util::apk_library_dir().join(format!("{stem}-{timestamp}-universal.apk"))
 }
 
-fn run_install(request: InstallRequest, sender: mpsc::Sender<InstallEvent>) {
-    let result = execute(request.clone(), &sender);
+fn run_install(request: InstallRequest, control: &TaskControl, sender: mpsc::Sender<InstallEvent>) {
+    let result = execute(&request, control, &sender);
     match result {
         Ok(converted) => {
             let message = if request.convert_only {
@@ -126,6 +140,7 @@ fn run_install(request: InstallRequest, sender: mpsc::Sender<InstallEvent>) {
             };
             let _ = sender.send(InstallEvent::Finished {
                 success: true,
+                cancelled: false,
                 message,
                 converted,
             });
@@ -133,6 +148,7 @@ fn run_install(request: InstallRequest, sender: mpsc::Sender<InstallEvent>) {
         Err(error) => {
             let _ = sender.send(InstallEvent::Finished {
                 success: false,
+                cancelled: error == TASK_CANCELLED && control.is_cancelled(),
                 message: error,
                 converted: None,
             });
@@ -141,16 +157,11 @@ fn run_install(request: InstallRequest, sender: mpsc::Sender<InstallEvent>) {
 }
 
 fn execute(
-    request: InstallRequest,
+    request: &InstallRequest,
+    control: &TaskControl,
     sender: &mpsc::Sender<InstallEvent>,
 ) -> Result<Option<PathBuf>, String> {
-    if request
-        .cancel
-        .as_ref()
-        .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
-    {
-        return Err("操作已取消".into());
-    }
+    control.checkpoint()?;
     if !request.package.is_file() {
         return Err(format!("安装包不存在：{}", request.package.display()));
     }
@@ -166,16 +177,16 @@ fn execute(
 
     match kind {
         PackageKind::Apk => {
-            install_apk(&request, &request.package, sender)?;
+            install_apk(request, &request.package, control, sender)?;
             Ok(None)
         }
         PackageKind::Aab => {
-            let converted = convert_aab(&request, sender)?;
+            let converted = convert_aab(request, control, sender)?;
             let _ = sender.send(InstallEvent::Converted(converted.clone()));
             if request.convert_only {
                 Ok(Some(converted))
             } else {
-                install_apk(&request, &converted, sender)?;
+                install_apk(request, &converted, control, sender)?;
                 Ok(Some(converted))
             }
         }
@@ -183,7 +194,7 @@ fn execute(
             if request.convert_only {
                 return Err("APKS 是设备相关集合，请直接安装；仅转换模式仅支持 AAB".to_owned());
             }
-            install_apks(&request, sender)?;
+            install_apks(request, control, sender)?;
             Ok(None)
         }
         PackageKind::Unknown => Err("无法识别安装包。支持 .apk、.aab、.apks".to_owned()),
@@ -193,6 +204,7 @@ fn execute(
 fn install_apk(
     request: &InstallRequest,
     apk: &Path,
+    control: &TaskControl,
     sender: &mpsc::Sender<InstallEvent>,
 ) -> Result<(), String> {
     if request.serial.trim().is_empty() {
@@ -211,24 +223,12 @@ fn install_apk(
     command
         .args(["-s", &request.serial, "install", "-r", "-d"])
         .arg(apk);
-    let default_stop = AtomicBool::new(false);
-    let stop = request.cancel.as_deref().unwrap_or(&default_stop);
-    let output = util::run_streaming_limited(
+    let output = run_install_command(
         &mut command,
         Duration::from_secs(600),
-        stop,
-        16 * 1024 * 1024,
-        |is_stderr, line| {
-            log(
-                sender,
-                if is_stderr {
-                    InstallLogLevel::Warning
-                } else {
-                    InstallLogLevel::Output
-                },
-                line,
-            );
-        },
+        control,
+        sender,
+        None,
     )?;
     let text = util::output_text(&output);
     if !output.status.success() || !text.contains("Success") {
@@ -245,6 +245,7 @@ fn install_apk(
 
 fn convert_aab(
     request: &InstallRequest,
+    control: &TaskControl,
     sender: &mpsc::Sender<InstallEvent>,
 ) -> Result<PathBuf, String> {
     let signing = request
@@ -311,22 +312,15 @@ fn convert_aab(
         .arg(format!("--ks-key-alias={}", signing.key_alias.trim()));
     let passwords = SigningPasswordFiles::new(signing)?;
     passwords.configure(&mut command);
-    let output = match run_install_command(&mut command, request, sender, Some(signing)) {
-        Ok(output) => output,
-        Err(error) => {
-            let _ = fs::remove_file(&temp_apks);
-            return Err(error);
-        }
-    };
+    let output = run_install_command(
+        &mut command,
+        Duration::from_secs(1800),
+        control,
+        sender,
+        Some(signing),
+    )?;
     drop(passwords);
-
-    if request
-        .cancel
-        .as_ref()
-        .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
-    {
-        return Err("操作已取消".into());
-    }
+    control.checkpoint()?;
 
     let output_text = signing.redact(&util::output_text(&output));
     if !output.status.success() || !temp_apks.is_file() {
@@ -356,7 +350,7 @@ fn convert_aab(
         util::ensure_dir(parent)?;
     }
     let universal_apk = scratch.path.join("universal.apk");
-    extract_universal_apk(&temp_apks, &universal_apk)?;
+    extract_universal_apk(&temp_apks, &universal_apk, control)?;
     if let Err(error) = fs::remove_file(&temp_apks) {
         log(
             sender,
@@ -370,15 +364,15 @@ fn convert_aab(
         InstallLogLevel::Step,
         "使用同一密钥重新签名 Universal APK，保留 v2/v3 并禁用可能导致系统整数溢出的 APK verity",
     );
-    let apk = sign_compatible_apk(request, signing, &scratch.path, &universal_apk, sender)?;
-    if request
-        .cancel
-        .as_ref()
-        .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
-    {
-        return Err("操作已取消".into());
-    }
-    publish_apk(&apk, &output_path)?;
+    let apk = sign_compatible_apk(
+        request,
+        signing,
+        &scratch.path,
+        &universal_apk,
+        control,
+        sender,
+    )?;
+    publish_apk(&apk, &output_path, control)?;
 
     log(
         sender,
@@ -394,6 +388,7 @@ fn sign_compatible_apk(
     signing: &SigningProfile,
     scratch: &Path,
     input: &Path,
+    control: &TaskControl,
     sender: &mpsc::Sender<InstallEvent>,
 ) -> Result<PathBuf, String> {
     let helper = scratch.join("androidtool-signing.jar");
@@ -428,7 +423,13 @@ fn sign_compatible_apk(
         .arg(signing.key_alias.trim())
         .arg(java_path_argument(&passwords.store.path))
         .arg(java_path_argument(&passwords.key.path));
-    let output = run_install_command(&mut command, request, sender, Some(signing))?;
+    let output = run_install_command(
+        &mut command,
+        Duration::from_secs(1800),
+        control,
+        sender,
+        Some(signing),
+    )?;
     if !output.status.success() || !output_apk.is_file() {
         return Err(format!(
             "APK 兼容签名或校验失败：\n{}",
@@ -443,23 +444,61 @@ fn sign_compatible_apk(
     Ok(output_apk)
 }
 
-fn publish_apk(source: &Path, destination: &Path) -> Result<(), String> {
-    // Reserve the destination exclusively, including when it appeared during conversion.
+fn copy_apk(source: impl Read, destination: &Path, control: &TaskControl) -> Result<(), String> {
+    control.checkpoint()?;
     let mut output = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(destination)
         .map_err(|error| format!("无法创建 APK {}: {error}", destination.display()))?;
-    let result = (|| -> std::io::Result<()> {
-        std::io::copy(&mut File::open(source)?, &mut output)?;
-        output.flush()
-    })();
-    drop(output);
-    if let Err(error) = result {
-        let _ = fs::remove_file(destination);
-        return Err(format!("保存 APK 失败：{error}"));
+    match copy_apk_data(source, &mut output, control) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            drop(output);
+            let _ = fs::remove_file(destination);
+            Err(error)
+        }
     }
+}
+
+fn publish_apk(source: &Path, destination: &Path, control: &TaskControl) -> Result<(), String> {
+    let input = File::open(source)
+        .map_err(|error| format!("无法打开 APK {}: {error}", source.display()))?;
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("无法创建临时 APK：{error}"))?;
+    copy_apk_data(input, temporary.as_file_mut(), control)?;
+    temporary
+        .persist_noclobber(destination)
+        .map_err(|error| format!("无法保存 APK {}: {error}", destination.display()))?;
     Ok(())
+}
+
+fn copy_apk_data(
+    mut source: impl Read,
+    output: &mut File,
+    control: &TaskControl,
+) -> Result<(), String> {
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        control.checkpoint()?;
+        let read = source
+            .read(&mut buffer)
+            .map_err(|error| format!("读取 APK 失败：{error}"))?;
+        if read == 0 {
+            break;
+        }
+        output
+            .write_all(&buffer[..read])
+            .map_err(|error| format!("写入 APK 失败：{error}"))?;
+    }
+    output
+        .flush()
+        .map_err(|error| format!("刷新 APK 失败：{error}"))?;
+    control.checkpoint()
 }
 
 // Rust canonicalize returns verbatim Windows paths, which Java's WindowsPathParser rejects.
@@ -611,7 +650,12 @@ impl SigningPasswordFiles {
     }
 }
 
-fn extract_universal_apk(apks_path: &Path, output_apk: &Path) -> Result<(), String> {
+fn extract_universal_apk(
+    apks_path: &Path,
+    output_apk: &Path,
+    control: &TaskControl,
+) -> Result<(), String> {
+    control.checkpoint()?;
     let file = File::open(apks_path)
         .map_err(|error| format!("无法打开 APKS {}: {error}", apks_path.display()))?;
     let mut archive =
@@ -626,43 +670,18 @@ fn extract_universal_apk(apks_path: &Path, output_apk: &Path) -> Result<(), Stri
         })
         .ok_or("APKS 中未找到 universal.apk，请确认已使用 universal 模式")?
         .to_owned();
-    let mut entry = archive
+    let entry = archive
         .by_name(&entry_name)
         .map_err(|error| error.to_string())?;
     if entry.size() == 0 {
         return Err("APKS 中的 universal.apk 为空".into());
     }
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output_apk)
-        .map_err(|error| format!("无法创建 APK {}: {error}", output_apk.display()))?;
-    let result = (|| {
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            let read = entry
-                .read(&mut buffer)
-                .map_err(|error| format!("读取 universal.apk 失败: {error}"))?;
-            if read == 0 {
-                break;
-            }
-            output
-                .write_all(&buffer[..read])
-                .map_err(|error| format!("写入 APK 失败: {error}"))?;
-        }
-        output
-            .flush()
-            .map_err(|error| format!("刷新 APK 失败: {error}"))
-    })();
-    drop(output);
-    if result.is_err() {
-        let _ = fs::remove_file(output_apk);
-    }
-    result
+    copy_apk(entry, output_apk, control)
 }
 
 fn install_apks(
     request: &InstallRequest,
+    control: &TaskControl,
     sender: &mpsc::Sender<InstallEvent>,
 ) -> Result<(), String> {
     if request.serial.trim().is_empty() {
@@ -695,7 +714,13 @@ fn install_apks(
         .arg(format!("--apks={}", java_path_argument(&request.package)))
         .arg(format!("--device-id={}", request.serial))
         .env("PATH", joined_path);
-    let output = run_install_command(&mut command, request, sender, None)?;
+    let output = run_install_command(
+        &mut command,
+        Duration::from_secs(1800),
+        control,
+        sender,
+        None,
+    )?;
 
     let text = util::output_text(&output);
     if !output.status.success() {
@@ -708,16 +733,15 @@ fn install_apks(
 
 fn run_install_command(
     command: &mut std::process::Command,
-    request: &InstallRequest,
+    timeout: Duration,
+    control: &TaskControl,
     sender: &mpsc::Sender<InstallEvent>,
     signing: Option<&SigningProfile>,
 ) -> Result<std::process::Output, String> {
-    let default_stop = AtomicBool::new(false);
-    let stop = request.cancel.as_deref().unwrap_or(&default_stop);
     util::run_streaming_limited(
         command,
-        Duration::from_secs(1800),
-        stop,
+        timeout,
+        control,
         16 * 1024 * 1024,
         |is_stderr, line| {
             let line = signing.map_or(line.clone(), |profile| profile.redact(&line));
@@ -757,16 +781,17 @@ mod tests {
         let scratch = ConversionScratch::new().unwrap();
         let source = scratch.path.join("source.apk");
         let output = scratch.path.join("published.apk");
+        let control = TaskControl::default();
         fs::write(&source, b"verified-apk").unwrap();
-        publish_apk(&source, &output).unwrap();
+        publish_apk(&source, &output, &control).unwrap();
         assert_eq!(fs::read(&output).unwrap(), b"verified-apk");
 
         fs::write(&source, b"replacement").unwrap();
-        assert!(publish_apk(&source, &output).is_err());
+        assert!(publish_apk(&source, &output, &control).is_err());
         assert_eq!(fs::read(&output).unwrap(), b"verified-apk");
 
         let failed_output = scratch.path.join("failed.apk");
-        assert!(publish_apk(&scratch.path.join("missing.apk"), &failed_output).is_err());
+        assert!(publish_apk(&scratch.path.join("missing.apk"), &failed_output, &control).is_err());
         assert!(!failed_output.exists());
     }
 
@@ -906,9 +931,10 @@ mod tests {
         archive.write_all(b"test-apk").unwrap();
         archive.finish().unwrap();
 
-        extract_universal_apk(&apks_path, &output_path).unwrap();
+        let control = TaskControl::default();
+        extract_universal_apk(&apks_path, &output_path, &control).unwrap();
         assert_eq!(fs::read(&output_path).unwrap(), b"test-apk");
-        assert!(extract_universal_apk(&apks_path, &output_path).is_err());
+        assert!(extract_universal_apk(&apks_path, &output_path, &control).is_err());
         assert_eq!(fs::read(&output_path).unwrap(), b"test-apk");
 
         let _ = fs::remove_dir_all(root);
@@ -930,7 +956,7 @@ mod tests {
             .unwrap();
         archive.write_all(b"apk-data").unwrap();
         archive.finish().unwrap();
-        extract_universal_apk(&archive_path, &output_path).unwrap();
+        extract_universal_apk(&archive_path, &output_path, &TaskControl::default()).unwrap();
         assert_eq!(fs::read(&output_path).unwrap(), b"apk-data");
         assert!(looks_like_scratch_write_failure(
             "Unable to sign APK\nFileDispatcherImpl.write0"

@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "androidtool"
-version = "0.0.12"
+version = "0.0.13"
 dependencies = [
  "anyhow",
  "axum",
@@ -91,6 +91,7 @@ dependencies = [
  "eframe",
  "gilrs",
  "image",
+ "libc",
  "parking_lot",
  "qrcodegen",
  "raw-window-handle",
@@ -100,6 +101,7 @@ dependencies = [
  "rmcp",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
  "ureq",

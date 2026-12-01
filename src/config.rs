@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 use crate::util;
 
@@ -85,10 +86,19 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let path = util::settings_path();
-        let text = serde_json::to_string_pretty(self)
-            .map_err(|error| format!("无法序列化配置: {error}"))?;
-        fs::write(&path, text).map_err(|error| format!("无法保存配置 {}: {error}", path.display()))
+        self.save_to(&util::settings_path())
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), String> {
+        let result = (|| -> std::io::Result<()> {
+            let directory = path.parent().unwrap_or_else(|| Path::new("."));
+            let mut file = tempfile::NamedTempFile::new_in(directory)?;
+            serde_json::to_writer_pretty(&mut file, self)?;
+            file.flush()?;
+            file.persist(path)?;
+            Ok(())
+        })();
+        result.map_err(|error| format!("无法保存配置 {}: {error}", path.display()))
     }
 
     pub fn resolved_adb(&self) -> Option<PathBuf> {
@@ -135,14 +145,19 @@ impl SigningProfile {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_configuration()?;
+        if self.store_password.is_empty() {
+            return Err("请输入 keystore 密码；密码仅在本次运行中保留".into());
+        }
+        Ok(())
+    }
+
+    pub fn validate_configuration(&self) -> Result<(), String> {
         if self.keystore_path.trim().is_empty() || !self.resolved_keystore().is_file() {
             return Err("请选择有效的 keystore 文件".into());
         }
         if self.key_alias.trim().is_empty() {
             return Err("请输入密钥别名（Key alias）".into());
-        }
-        if self.store_password.is_empty() {
-            return Err("请输入 keystore 密码；密码仅在本次运行中保留".into());
         }
         if self.store_password.contains(['\r', '\n']) || self.key_password.contains(['\r', '\n']) {
             return Err("bundletool 密码不支持换行符".into());
@@ -193,10 +208,14 @@ mod tests {
             id: "test".into(),
             ..Default::default()
         });
-        let json = serde_json::to_string(&config).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("androidtool.settings.json");
+        AppConfig::default().save_to(&path).unwrap();
+        config.save_to(&path).unwrap();
+        let json = fs::read_to_string(&path).unwrap();
         assert!(!json.contains("secret"));
         assert!(!format!("{config:?}").contains("secret"));
-        let restored: AppConfig = serde_json::from_str(&json).unwrap();
+        let restored = AppConfig::load_from_dir(directory.path());
         assert_eq!(restored.signing_profiles.len(), 2);
         let profile = &restored.signing_profiles[0];
         assert_eq!(profile.key_alias, "release-key");
