@@ -5159,15 +5159,17 @@ impl AndroidToolApp {
                     });
                 });
                 ui.separator();
-                if self.installer.signing_edit.is_some() {
-                    self.signing_editor(ui);
-                } else {
-                    self.signing_list(ui);
-                }
+                self.signing_list(ui);
                 close
             });
-        if response.inner || response.should_close() {
+        if self.installer.signing_edit.is_none() && (response.inner || response.should_close()) {
             self.close_signing_drawer();
+        }
+        if self.installer.signing_edit.is_some() {
+            let response = self.show_signing_editor_modal(ctx);
+            if response.should_close() || response.inner {
+                self.installer.signing_edit = None;
+            }
         }
     }
 
@@ -5194,42 +5196,62 @@ impl AndroidToolApp {
                     } else {
                         &profile.name
                     };
-                    self.card_frame(ui).show(ui, |ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("删除").clicked() {
-                                remove = Some(index);
-                            }
-                            if ui.button("配置").clicked() {
-                                edit = Some(SigningEdit {
-                                    index: Some(index),
-                                    draft: profile.clone(),
-                                    error: None,
-                                });
-                            }
-                            ui.add(egui::Label::new(RichText::new(name).strong()).truncate())
-                                .on_hover_text(name);
-                        });
-                        let alias = if profile.key_alias.trim().is_empty() {
-                            "尚未设置别名"
-                        } else {
-                            &profile.key_alias
-                        };
-                        ui.add(
-                            egui::Label::new(RichText::new(alias).size(10.5).color(colors.muted))
+                    Frame::new()
+                        .fill(colors.panel)
+                        .stroke(Stroke::new(1.0, colors.border))
+                        .corner_radius(12)
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.set_height(90.0);
+                            ui.horizontal(|ui| {
+                                let row_width = ui.available_width().max(0.0);
+                                let row_height = ui.spacing().interact_size.y;
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(row_width, row_height),
+                                    Layout::right_to_left(Align::Center),
+                                    |ui| {
+                                        if ui.small_button("删除").clicked() {
+                                            remove = Some(index);
+                                        }
+                                        if ui.button("配置").clicked() {
+                                            edit = Some(SigningEdit {
+                                                index: Some(index),
+                                                draft: profile.clone(),
+                                                error: None,
+                                            });
+                                        }
+                                        ui.add(
+                                            egui::Label::new(RichText::new(name).strong())
+                                                .truncate(),
+                                        )
+                                        .on_hover_text(name);
+                                    },
+                                );
+                            });
+                            let alias = if profile.key_alias.trim().is_empty() {
+                                "尚未设置别名"
+                            } else {
+                                &profile.key_alias
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(alias).size(10.5).color(colors.muted),
+                                )
                                 .truncate(),
-                        )
-                        .on_hover_text(alias);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&profile.keystore_path)
-                                    .size(9.5)
-                                    .color(colors.muted),
                             )
-                            .truncate(),
-                        )
-                        .on_hover_text(&profile.keystore_path);
-                    });
-                    ui.add_space(5.0);
+                            .on_hover_text(alias);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&profile.keystore_path)
+                                        .size(9.5)
+                                        .color(colors.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&profile.keystore_path);
+                        });
+                    ui.add_space(7.0);
                 }
             });
         if ui.button("＋ 添加密钥").clicked() {
@@ -5276,54 +5298,106 @@ impl AndroidToolApp {
         }
     }
 
-    fn signing_editor(&mut self, ui: &mut Ui) {
+    fn show_signing_editor_modal(&mut self, ctx: &egui::Context) -> egui::ModalResponse<bool> {
+        let id = Id::new("signing-profile-editor-modal");
+        let bounds = ctx.content_rect();
+        let frame = Frame::popup(&ctx.style()).inner_margin(16);
+        let width = bounds.width().min(520.0);
+        egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).default_width(width))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width((width - frame.total_margin().sum().x).max(0.0));
+                self.signing_editor(ui, bounds.height())
+            })
+    }
+
+    fn signing_editor(&mut self, ui: &mut Ui, viewport_height: f32) -> bool {
         let colors = theme::palette(ui.ctx());
         let mut browse = false;
-        let mut back = false;
+        let mut cancel = false;
         let mut save = false;
         if let Some(form) = self.installer.signing_edit.as_mut() {
-            ui.horizontal(|ui| {
-                back = ui.button("‹ 返回列表").clicked();
-                ui.label(RichText::new("配置密钥").strong());
+            ui.heading(if form.index.is_some() {
+                "配置密钥"
+            } else {
+                "添加密钥"
             });
             ui.separator();
             ScrollArea::vertical()
                 .id_salt("signing-profile-editor")
-                .max_height((ui.available_height() - 68.0).max(0.0))
+                .max_height((viewport_height - 150.0).max(0.0))
                 .show(ui, |ui| {
-                    ui.label("名称");
-                    ui.add(
-                        TextEdit::singleline(&mut form.draft.name)
-                            .hint_text("例如：生产环境")
-                            .desired_width(ui.available_width()),
-                    );
-                    ui.label("Keystore 文件");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        browse = ui.button("浏览…").clicked();
-                        ui.add(
-                            TextEdit::singleline(&mut form.draft.keystore_path)
-                                .hint_text(".jks / .keystore / .p12")
-                                .desired_width(f32::INFINITY)
-                                .horizontal_align(Align::Min),
+                    ui.horizontal(|ui| {
+                        let label_width = 138.0;
+                        let input_height = ui.spacing().interact_size.y;
+                        ui.add_sized(
+                            [label_width, input_height],
+                            egui::Label::new("名称").selectable(false),
+                        );
+                        ui.add_sized(
+                            [ui.available_width(), input_height],
+                            TextEdit::singleline(&mut form.draft.name).hint_text("例如：生产环境"),
                         );
                     });
-                    ui.label("密钥别名（Key alias）");
-                    ui.add(
-                        TextEdit::singleline(&mut form.draft.key_alias)
-                            .desired_width(ui.available_width()),
-                    );
-                    ui.label("Keystore 密码");
-                    ui.add(
-                        TextEdit::singleline(&mut form.draft.store_password)
-                            .password(true)
-                            .desired_width(ui.available_width()),
-                    );
-                    ui.label("密钥密码（留空则与 Keystore 密码相同）");
-                    ui.add(
-                        TextEdit::singleline(&mut form.draft.key_password)
-                            .password(true)
-                            .desired_width(ui.available_width()),
-                    );
+                    ui.horizontal(|ui| {
+                        let label_width = 138.0;
+                        let input_height = ui.spacing().interact_size.y;
+                        ui.add_sized(
+                            [label_width, input_height],
+                            egui::Label::new("Keystore 文件").selectable(false),
+                        );
+                        let browse_width = 68.0;
+                        let input_width =
+                            (ui.available_width() - browse_width - ui.spacing().item_spacing.x)
+                                .max(120.0);
+                        ui.add_sized(
+                            [input_width, input_height],
+                            TextEdit::singleline(&mut form.draft.keystore_path)
+                                .hint_text(".jks / .keystore / .p12"),
+                        );
+                        browse = ui
+                            .add_sized([browse_width, input_height], egui::Button::new("浏览…"))
+                            .clicked();
+                    });
+                    ui.horizontal(|ui| {
+                        let label_width = 138.0;
+                        let input_height = ui.spacing().interact_size.y;
+                        ui.add_sized(
+                            [label_width, input_height],
+                            egui::Label::new("密钥别名").selectable(false),
+                        );
+                        ui.add_sized(
+                            [ui.available_width(), input_height],
+                            TextEdit::singleline(&mut form.draft.key_alias).hint_text("Key alias"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        let label_width = 138.0;
+                        let input_height = ui.spacing().interact_size.y;
+                        ui.add_sized(
+                            [label_width, input_height],
+                            egui::Label::new("Keystore 密码").selectable(false),
+                        );
+                        ui.add_sized(
+                            [ui.available_width(), input_height],
+                            TextEdit::singleline(&mut form.draft.store_password).password(true),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        let label_width = 138.0;
+                        let input_height = ui.spacing().interact_size.y;
+                        ui.add_sized(
+                            [label_width, input_height],
+                            egui::Label::new("密钥密码").selectable(false),
+                        );
+                        ui.add_sized(
+                            [ui.available_width(), input_height],
+                            TextEdit::singleline(&mut form.draft.key_password)
+                                .password(true)
+                                .hint_text("留空则与 Keystore 密码相同"),
+                        );
+                    });
                     if let Some(error) = &form.error {
                         ui.colored_label(colors.red, error);
                     }
@@ -5335,7 +5409,12 @@ impl AndroidToolApp {
                     );
                 });
             ui.separator();
-            save = ui.button("保存配置").clicked();
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    save = ui.button("保存配置").clicked();
+                    cancel = ui.button("取消").clicked();
+                });
+            });
         }
         if browse {
             if let Some(path) = rfd::FileDialog::new()
@@ -5347,16 +5426,19 @@ impl AndroidToolApp {
                 }
             }
         }
-        if back {
-            self.installer.signing_edit = None;
+        if cancel {
+            return true;
         }
         if save {
             if let Err(error) = self.commit_signing_edit() {
                 if let Some(form) = self.installer.signing_edit.as_mut() {
                     form.error = Some(error);
                 }
+            } else {
+                return true;
             }
         }
+        false
     }
 
     fn commit_signing_edit(&mut self) -> Result<(), String> {
@@ -7696,6 +7778,44 @@ drwxrwx--- 2 root sdcard_rw 4096 2026-11-11 10:20 Download
                 .unwrap();
             assert!((rect.right() - width).abs() <= 1.0, "{rect:?} at {width}");
             assert!(rect.width() <= 409.0, "{rect:?}");
+            app.installer.signing_edit = Some(SigningEdit {
+                index: Some(0),
+                draft: app.config.signing_profiles[0].clone(),
+                error: None,
+            });
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                app.show_signing_drawer(ctx)
+            });
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                app.show_signing_drawer(ctx)
+            });
+            let modal_rect = ctx
+                .memory(|memory| memory.area_rect(Id::new("signing-profile-editor-modal")))
+                .unwrap();
+            assert!(modal_rect.width() <= 520.0, "{modal_rect:?}");
+            assert!(
+                (modal_rect.center().x - width / 2.0).abs() <= 20.0,
+                "{modal_rect:?}"
+            );
+            assert!(
+                (modal_rect.center().y - 450.0).abs() <= 30.0,
+                "{modal_rect:?}"
+            );
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| app.show_signing_drawer(ctx),
+            );
+            assert!(app.installer.signing_edit.is_none());
+            assert!(app.installer.signing_drawer_open);
         }
     }
 
