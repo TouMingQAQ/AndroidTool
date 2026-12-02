@@ -372,8 +372,10 @@ struct InstallerState {
     converted: Option<PathBuf>,
     apk_library: Vec<PathBuf>,
     aab_library: Vec<PathBuf>,
+    external_packages: Vec<PathBuf>,
     selected_package: Option<PathBuf>,
     package_library_loaded: bool,
+    delete_confirmation: Option<PathBuf>,
     log_auto_scroll: bool,
 }
 
@@ -1016,35 +1018,180 @@ impl AndroidToolApp {
             Ok(paths) => self.installer.aab_library = paths,
             Err(error) => self.toast(error, false),
         }
+        let mut external: Vec<PathBuf> = Vec::new();
+        for path in &self.config.external_packages {
+            let path = PathBuf::from(path);
+            if !path.is_file() {
+                continue;
+            }
+            if package_is_in_library(&path) {
+                continue;
+            }
+            if !external.iter().any(|entry| same_package_path(entry, &path)) {
+                external.push(path);
+            }
+        }
+        let previous: Vec<PathBuf> = self
+            .config
+            .external_packages
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let external_changed = previous.len() != external.len()
+            || previous
+                .iter()
+                .zip(external.iter())
+                .any(|(old, new)| !same_package_path(old, new));
+        if external_changed {
+            self.config.external_packages = external
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect();
+            self.mark_config_dirty();
+        }
+        self.installer.external_packages = external;
+        self.installer
+            .apk_library
+            .sort_by_cached_key(|path| util::file_name(path).to_lowercase());
+        self.installer
+            .aab_library
+            .sort_by_cached_key(|path| util::file_name(path).to_lowercase());
         let selected_exists = self
             .installer
             .selected_package
             .as_ref()
-            .is_some_and(|path| {
-                self.installer.apk_library.contains(path)
-                    || self.installer.aab_library.contains(path)
+            .is_some_and(|selected| {
+                self.installer
+                    .apk_library
+                    .iter()
+                    .chain(self.installer.aab_library.iter())
+                    .chain(self.installer.external_packages.iter())
+                    .any(|path| same_package_path(path, selected))
             });
         if !selected_exists {
             self.installer.selected_package = None;
         }
     }
 
-    fn import_package_to_library(&mut self, path: &Path) {
-        match crate::apk_library::import_package(path) {
-            Ok(imported) => {
-                self.refresh_package_library();
-                self.installer.selected_package = Some(imported.clone());
-                self.toast(
-                    format!(
-                        "已导入安装包：{} ({})",
-                        util::file_name(&imported),
-                        PackageKind::detect(&imported).label()
-                    ),
-                    true,
-                );
-            }
-            Err(error) => self.toast(error, false),
+    fn register_external_package(&mut self, path: &Path) {
+        let kind = PackageKind::detect(path);
+        if kind == PackageKind::Unknown {
+            self.toast(format!("不支持的安装包：{}", path.display()), false);
+            return;
         }
+        if !path.is_file() {
+            self.toast(format!("安装包不存在：{}", path.display()), false);
+            return;
+        }
+        let path = clean_package_path(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
+        if package_is_in_library(&path) {
+            self.refresh_package_library();
+            self.installer.selected_package = self
+                .installer
+                .apk_library
+                .iter()
+                .chain(self.installer.aab_library.iter())
+                .find(|entry| same_package_path(entry, &path))
+                .cloned()
+                .or(Some(path.clone()));
+            self.toast(
+                format!("已添加到安装包列表：{}", util::file_name(&path)),
+                true,
+            );
+            return;
+        }
+        let path_text = path.to_string_lossy().into_owned();
+        if !self.config.external_packages.contains(&path_text) {
+            self.config.external_packages.push(path_text);
+            self.mark_config_dirty();
+        }
+        self.refresh_package_library();
+        self.installer.selected_package = Some(path.clone());
+        self.toast(
+            format!(
+                "已登记安装包路径：{} ({})",
+                util::file_name(&path),
+                kind.label()
+            ),
+            true,
+        );
+    }
+
+    fn open_package_folder(&mut self, path: &Path) {
+        if !path.parent().is_some_and(|parent| parent.is_dir()) {
+            self.remove_package_from_list(path);
+            self.toast(
+                format!("安装包所在目录不存在，已从列表移除：{}", path.display()),
+                false,
+            );
+            return;
+        }
+        util::reveal_file(path);
+    }
+
+    fn remove_external_package(&mut self, path: &Path) {
+        self.config
+            .external_packages
+            .retain(|entry| !same_package_path(Path::new(entry), path));
+        self.installer
+            .external_packages
+            .retain(|entry| !same_package_path(entry, path));
+        if self
+            .installer
+            .selected_package
+            .as_deref()
+            .is_some_and(|selected| same_package_path(selected, path))
+        {
+            self.installer.selected_package = None;
+        }
+        self.mark_config_dirty();
+    }
+
+    fn remove_package_from_list(&mut self, path: &Path) {
+        self.installer
+            .queue
+            .retain(|item| !same_package_path(&item.path, path));
+        if self
+            .installer
+            .active_path
+            .as_deref()
+            .is_some_and(|active| same_package_path(active, path))
+        {
+            if let Some(session) = &self.installer.session {
+                session.control().cancel();
+            }
+        }
+        let external = self
+            .installer
+            .external_packages
+            .iter()
+            .any(|entry| same_package_path(entry, path));
+        if external {
+            self.remove_external_package(path);
+            self.toast(
+                format!("已从安装包列表移除：{}", util::file_name(path)),
+                true,
+            );
+            return;
+        }
+        self.installer
+            .apk_library
+            .retain(|entry| !same_package_path(entry, path));
+        self.installer
+            .aab_library
+            .retain(|entry| !same_package_path(entry, path));
+        if self
+            .installer
+            .selected_package
+            .as_deref()
+            .is_some_and(|selected| same_package_path(selected, path))
+        {
+            self.installer.selected_package = None;
+        }
+        self.toast(
+            format!("已从安装包列表移除：{}", util::file_name(path)),
+            true,
+        );
     }
 
     fn start_next_install(&mut self) {
@@ -1667,7 +1814,7 @@ impl AndroidToolApp {
             if kind != PackageKind::Unknown
                 && (self.page == Page::Installer || self.config.auto_install_drops)
             {
-                self.import_package_to_library(&path);
+                self.register_external_package(&path);
                 self.set_page(Page::Installer);
             } else {
                 if let Some(parent) = path.parent() {
@@ -3789,7 +3936,7 @@ impl AndroidToolApp {
             self.section_title(
                 ui,
                 "安装包",
-                "拖入后复制到安装器目录，选择卡片再执行对应操作",
+                "拖入后仅登记原始路径，不复制文件；选择卡片再执行对应操作",
             );
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -3806,7 +3953,7 @@ impl AndroidToolApp {
                         .pick_files()
                     {
                         for path in paths {
-                            self.import_package_to_library(&path);
+                            self.register_external_package(&path);
                         }
                     }
                 }
@@ -3831,6 +3978,7 @@ impl AndroidToolApp {
                 .apk_library
                 .iter()
                 .chain(self.installer.aab_library.iter())
+                .chain(self.installer.external_packages.iter())
                 .cloned()
                 .collect();
             ui.add_space(10.0);
@@ -3858,7 +4006,7 @@ impl AndroidToolApp {
                             );
                             ui.label(
                                 RichText::new(
-                                    "安装包会先复制到安装器目录；AAB 选择卡片后可转换或转换并安装",
+                                    "拖入的文件只记录原始路径，不复制；文件移动或删除后会自动从列表移除",
                                 )
                                 .size(10.5)
                                 .color(colors.muted),
@@ -3971,6 +4119,8 @@ impl AndroidToolApp {
         let mut convert_only = false;
         let mut install = false;
         let mut cancel_queue = None;
+        let mut open_folder = false;
+        let mut remove = false;
         let type_color = match kind {
             PackageKind::Apk => colors.green,
             PackageKind::Aab => colors.orange,
@@ -4008,6 +4158,23 @@ impl AndroidToolApp {
                     )
                     .truncate(),
                 );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("打开所在目录").clicked() {
+                        open_folder = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("删除").color(colors.red))
+                                .fill(colors.card)
+                                .corner_radius(9),
+                        )
+                        .on_hover_text("仅从安装包列表移除，不会删除磁盘文件")
+                        .clicked()
+                    {
+                        remove = true;
+                    }
+                });
                 ui.add_space(6.0);
                 if active {
                     ui.label(
@@ -4099,6 +4266,10 @@ impl AndroidToolApp {
             self.enqueue_package(path, true);
         } else if install {
             self.enqueue_package(path, false);
+        } else if open_folder {
+            self.open_package_folder(&path);
+        } else if remove {
+            self.installer.delete_confirmation = Some(path);
         }
     }
 
@@ -5441,6 +5612,60 @@ impl AndroidToolApp {
             })
     }
 
+    fn show_package_delete_modal(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.installer.delete_confirmation.clone() else {
+            return;
+        };
+        let colors = theme::palette(ctx);
+        let mut confirm = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(Id::new("installer-delete-package-modal")).show(ctx, |ui| {
+            ui.set_min_width(360.0);
+            ui.heading("移除安装包");
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(RichText::new(util::file_name(&path)).size(13.0).strong()).wrap(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(path.display().to_string())
+                        .monospace()
+                        .size(9.5)
+                        .color(colors.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("仅从安装包列表移除，不会删除磁盘上的原始文件。")
+                    .size(10.5)
+                    .color(colors.muted),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("取消").clicked() {
+                    cancel = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("确认移除").color(colors.bg))
+                            .fill(colors.red)
+                            .corner_radius(8),
+                    )
+                    .clicked()
+                {
+                    confirm = true;
+                }
+            });
+        });
+        if modal.should_close() || cancel {
+            self.installer.delete_confirmation = None;
+        } else if confirm {
+            self.remove_package_from_list(&path);
+            self.installer.delete_confirmation = None;
+        }
+    }
+
     fn signing_editor(&mut self, ui: &mut Ui, viewport_height: f32) -> bool {
         let colors = theme::palette(ui.ctx());
         let mut browse = false;
@@ -6374,7 +6599,7 @@ impl AndroidToolApp {
         painter.text(
             inner.center() + egui::vec2(0.0, 62.0),
             Align2::CENTER_CENTER,
-            "APK / AAB / APKS 会复制到安装器列表，选择卡片后再执行操作",
+            "APK / AAB / APKS 会登记到安装器列表，选择卡片后再执行操作",
             FontId::new(11.0, egui::FontFamily::Proportional),
             theme::alpha(colors.muted, alpha),
         );
@@ -6467,6 +6692,7 @@ impl eframe::App for AndroidToolApp {
         self.send_gamepad_state();
         self.show_wireless_modal(ctx);
         self.show_drop_overlay(ctx);
+        self.show_package_delete_modal(ctx);
         if self.installer.signing_drawer_open {
             self.show_signing_drawer(ctx);
         } else {
@@ -6480,6 +6706,47 @@ fn package_size_label(path: &Path) -> String {
     std::fs::metadata(path)
         .map(|meta| format!("{:.1} MB", meta.len() as f64 / 1024.0 / 1024.0))
         .unwrap_or_else(|_| "大小未知".to_owned())
+}
+
+fn package_is_in_library(path: &Path) -> bool {
+    let path_text = normalized_path_text(path);
+    [util::apk_library_dir(), util::aab_library_dir()]
+        .iter()
+        .any(|directory| {
+            let directory_text = normalized_path_text(directory);
+            path_text == directory_text
+                || path_text.starts_with(&(directory_text + std::path::MAIN_SEPARATOR_STR))
+        })
+}
+
+fn same_package_path(left: &Path, right: &Path) -> bool {
+    left == right || normalized_path_text(left) == normalized_path_text(right)
+}
+
+fn normalized_path_text(path: &Path) -> String {
+    let text = path
+        .canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let text = text
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&text)
+        .trim_end_matches(['/', '\\'])
+        .to_owned();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+fn clean_package_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(stripped) => PathBuf::from(stripped),
+        None => path.to_path_buf(),
+    }
 }
 
 fn installer_package_card(
@@ -7959,7 +8226,7 @@ drwxrwx--- 2 root sdcard_rw 4096 2026-11-11 10:20 Download
     }
 
     #[test]
-    fn importing_aab_only_adds_it_to_installer_library() {
+    fn dropped_aab_registers_source_path_without_copying() {
         let mut app = AndroidToolApp::from_config(AppConfig::default(), false);
         let name = format!(
             "drop-test-{}-{}.aab",
@@ -7970,22 +8237,103 @@ drwxrwx--- 2 root sdcard_rw 4096 2026-11-11 10:20 Download
         );
         let source = std::env::temp_dir().join(&name);
         std::fs::write(&source, b"test bundle").unwrap();
-        app.import_package_to_library(&source);
-        let imported = app
+        app.register_external_package(&source);
+        let registered = app
             .installer
-            .aab_library
+            .external_packages
             .iter()
             .find(|path| path.file_name().and_then(|name| name.to_str()) == Some(name.as_str()))
             .cloned();
-        assert!(imported.is_some(), "imported AAB card was not added");
+        assert!(registered.is_some(), "external AAB card was not added");
+        let registered = registered.unwrap();
+        assert!(same_package_path(&registered, &source));
+        assert!(
+            registered.is_file(),
+            "source file should not be moved or copied"
+        );
+        assert!(
+            !app.installer
+                .aab_library
+                .iter()
+                .any(|path| path.file_name().and_then(|name| name.to_str()) == Some(name.as_str()))
+        );
+        assert_eq!(app.config.external_packages.len(), 1);
+        assert!(app.config_dirty);
         assert!(app.installer.queue.is_empty());
         assert!(app.installer.session.is_none());
-        assert_eq!(app.installer.selected_package, imported);
-        if let Some(imported) = imported {
-            assert_eq!(PackageKind::detect(&imported), PackageKind::Aab);
-            let _ = std::fs::remove_file(imported);
-        }
+        assert_eq!(app.installer.selected_package, Some(registered.clone()));
+        assert_eq!(PackageKind::detect(&registered), PackageKind::Aab);
         let _ = std::fs::remove_file(source);
+    }
+
+    #[test]
+    fn refreshing_library_removes_missing_external_packages() {
+        let mut app = AndroidToolApp::from_config(AppConfig::default(), false);
+        let source = std::env::temp_dir().join(format!(
+            "missing-external-{}-{}.apk",
+            std::process::id(),
+            chrono::Local::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_default()
+        ));
+        std::fs::write(&source, b"apk").unwrap();
+        app.register_external_package(&source);
+        assert_eq!(app.installer.external_packages.len(), 1);
+        std::fs::remove_file(&source).unwrap();
+        app.refresh_package_library();
+        assert!(app.installer.external_packages.is_empty());
+        assert!(app.config.external_packages.is_empty());
+        assert!(app.installer.selected_package.is_none());
+    }
+
+    #[test]
+    fn removing_package_from_list_keeps_source_file() {
+        let mut app = AndroidToolApp::from_config(AppConfig::default(), false);
+        let source = std::env::temp_dir().join(format!(
+            "remove-external-{}-{}.apk",
+            std::process::id(),
+            chrono::Local::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_default()
+        ));
+        std::fs::write(&source, b"apk").unwrap();
+        app.register_external_package(&source);
+        let registered = app.installer.external_packages[0].clone();
+        app.remove_package_from_list(&registered);
+        assert!(app.installer.external_packages.is_empty());
+        assert!(app.config.external_packages.is_empty());
+        assert!(registered.is_file());
+        let _ = std::fs::remove_file(source);
+    }
+
+    #[test]
+    fn project_library_files_are_not_registered_as_external() {
+        let mut app = AndroidToolApp::from_config(AppConfig::default(), false);
+        let directory = util::apk_library_dir();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!(
+            "library-test-{}-{}.apk",
+            std::process::id(),
+            chrono::Local::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_default()
+        ));
+        std::fs::write(&path, b"apk").unwrap();
+        app.register_external_package(&path);
+        assert!(app.config.external_packages.is_empty());
+        assert!(
+            app.installer
+                .apk_library
+                .iter()
+                .any(|entry| same_package_path(entry, &path))
+        );
+        assert!(
+            app.installer
+                .selected_package
+                .as_deref()
+                .is_some_and(|entry| same_package_path(entry, &path))
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
