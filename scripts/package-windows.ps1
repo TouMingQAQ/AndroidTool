@@ -111,7 +111,12 @@ try {
         Write-Host "Setup installer: $setup"
     }
     foreach ($artifact in $artifacts) {
-        $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+        $stream = [IO.File]::OpenRead($artifact)
+        try {
+            $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)).ToLowerInvariant()
+        } finally {
+            $stream.Dispose()
+        }
         "$hash  $(Split-Path $artifact -Leaf)" | Set-Content -LiteralPath "$artifact.sha256" -Encoding ascii
     }
 } finally {

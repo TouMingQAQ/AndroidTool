@@ -375,8 +375,14 @@ struct InstallerState {
     external_packages: Vec<PathBuf>,
     selected_package: Option<PathBuf>,
     package_library_loaded: bool,
-    delete_confirmation: Option<PathBuf>,
+    delete_confirmation: Option<PackageDeleteConfirmation>,
     log_auto_scroll: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PackageDeleteConfirmation {
+    path: PathBuf,
+    final_step: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1168,10 +1174,6 @@ impl AndroidToolApp {
             .any(|entry| same_package_path(entry, path));
         if external {
             self.remove_external_package(path);
-            self.toast(
-                format!("已从安装包列表移除：{}", util::file_name(path)),
-                true,
-            );
             return;
         }
         self.installer
@@ -1188,10 +1190,41 @@ impl AndroidToolApp {
         {
             self.installer.selected_package = None;
         }
-        self.toast(
-            format!("已从安装包列表移除：{}", util::file_name(path)),
-            true,
-        );
+    }
+
+    fn delete_package_from_disk(&mut self, path: &Path) {
+        if self
+            .installer
+            .active_path
+            .as_deref()
+            .is_some_and(|active| same_package_path(active, path))
+        {
+            if let Some(session) = &self.installer.session {
+                session.control().cancel();
+            }
+        }
+        match std::fs::remove_file(path) {
+            Ok(()) => {
+                self.remove_package_from_list(path);
+                self.toast(format!("已永久删除安装包：{}", util::file_name(path)), true);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.remove_package_from_list(path);
+                self.toast(
+                    format!(
+                        "安装包文件已不存在，已清理列表数据：{}",
+                        util::file_name(path)
+                    ),
+                    true,
+                );
+            }
+            Err(error) => {
+                self.toast(
+                    format!("删除安装包失败：{}（{error}）", path.display()),
+                    false,
+                );
+            }
+        }
     }
 
     fn start_next_install(&mut self) {
@@ -4169,7 +4202,7 @@ impl AndroidToolApp {
                                 .fill(colors.card)
                                 .corner_radius(9),
                         )
-                        .on_hover_text("仅从安装包列表移除，不会删除磁盘文件")
+                        .on_hover_text("永久删除磁盘文件，需要两级确认")
                         .clicked()
                     {
                         remove = true;
@@ -4269,7 +4302,10 @@ impl AndroidToolApp {
         } else if open_folder {
             self.open_package_folder(&path);
         } else if remove {
-            self.installer.delete_confirmation = Some(path);
+            self.installer.delete_confirmation = Some(PackageDeleteConfirmation {
+                path,
+                final_step: false,
+            });
         }
     }
 
@@ -5613,15 +5649,25 @@ impl AndroidToolApp {
     }
 
     fn show_package_delete_modal(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.installer.delete_confirmation.clone() else {
+        let Some(confirmation) = self.installer.delete_confirmation.clone() else {
             return;
         };
+        let path = confirmation.path;
         let colors = theme::palette(ctx);
-        let mut confirm = false;
+        let mut proceed = false;
         let mut cancel = false;
-        let modal = egui::Modal::new(Id::new("installer-delete-package-modal")).show(ctx, |ui| {
+        let modal_id = if confirmation.final_step {
+            "installer-delete-package-final-modal"
+        } else {
+            "installer-delete-package-warning-modal"
+        };
+        let modal = egui::Modal::new(Id::new(modal_id)).show(ctx, |ui| {
             ui.set_min_width(360.0);
-            ui.heading("移除安装包");
+            ui.heading(if confirmation.final_step {
+                "最终确认删除"
+            } else {
+                "删除安装包"
+            });
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(RichText::new(util::file_name(&path)).size(13.0).strong()).wrap(),
@@ -5636,11 +5682,25 @@ impl AndroidToolApp {
                 .wrap(),
             );
             ui.add_space(8.0);
-            ui.label(
-                RichText::new("仅从安装包列表移除，不会删除磁盘上的原始文件。")
-                    .size(10.5)
-                    .color(colors.muted),
-            );
+            if confirmation.final_step {
+                ui.label(
+                    RichText::new("此操作将永久删除磁盘上的安装包文件，且无法撤销。")
+                        .size(10.5)
+                        .color(colors.red),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("请确认路径无误后再执行删除。")
+                        .size(10.0)
+                        .color(colors.muted),
+                );
+            } else {
+                ui.label(
+                    RichText::new("继续后需要再次确认，最终将永久删除该文件。")
+                        .size(10.5)
+                        .color(colors.muted),
+                );
+            }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui.button("取消").clicked() {
@@ -5648,21 +5708,32 @@ impl AndroidToolApp {
                 }
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("确认移除").color(colors.bg))
-                            .fill(colors.red)
-                            .corner_radius(8),
+                        egui::Button::new(
+                            RichText::new(if confirmation.final_step {
+                                "永久删除"
+                            } else {
+                                "继续删除"
+                            })
+                            .color(colors.bg),
+                        )
+                        .fill(colors.red)
+                        .corner_radius(8),
                     )
                     .clicked()
                 {
-                    confirm = true;
+                    proceed = true;
                 }
             });
         });
         if modal.should_close() || cancel {
             self.installer.delete_confirmation = None;
-        } else if confirm {
-            self.remove_package_from_list(&path);
-            self.installer.delete_confirmation = None;
+        } else if proceed {
+            if confirmation.final_step {
+                self.installer.delete_confirmation = None;
+                self.delete_package_from_disk(&path);
+            } else if let Some(confirmation) = &mut self.installer.delete_confirmation {
+                confirmation.final_step = true;
+            }
         }
     }
 
@@ -8287,10 +8358,10 @@ drwxrwx--- 2 root sdcard_rw 4096 2026-11-11 10:20 Download
     }
 
     #[test]
-    fn removing_package_from_list_keeps_source_file() {
+    fn deleting_package_removes_source_file_and_card() {
         let mut app = AndroidToolApp::from_config(AppConfig::default(), false);
         let source = std::env::temp_dir().join(format!(
-            "remove-external-{}-{}.apk",
+            "delete-external-{}-{}.apk",
             std::process::id(),
             chrono::Local::now()
                 .timestamp_nanos_opt()
@@ -8299,11 +8370,91 @@ drwxrwx--- 2 root sdcard_rw 4096 2026-11-11 10:20 Download
         std::fs::write(&source, b"apk").unwrap();
         app.register_external_package(&source);
         let registered = app.installer.external_packages[0].clone();
-        app.remove_package_from_list(&registered);
+        app.delete_package_from_disk(&registered);
         assert!(app.installer.external_packages.is_empty());
         assert!(app.config.external_packages.is_empty());
-        assert!(registered.is_file());
-        let _ = std::fs::remove_file(source);
+        assert!(app.installer.selected_package.is_none());
+        assert!(!registered.exists());
+    }
+
+    #[test]
+    fn deleting_missing_package_clears_registered_data() {
+        let mut app = AndroidToolApp::from_config(AppConfig::default(), false);
+        let source = std::env::temp_dir().join(format!(
+            "delete-missing-external-{}-{}.apk",
+            std::process::id(),
+            chrono::Local::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_default()
+        ));
+        std::fs::write(&source, b"apk").unwrap();
+        app.register_external_package(&source);
+        let registered = app.installer.external_packages[0].clone();
+        std::fs::remove_file(&registered).unwrap();
+        app.delete_package_from_disk(&registered);
+        assert!(app.installer.external_packages.is_empty());
+        assert!(app.config.external_packages.is_empty());
+        assert!(app.installer.selected_package.is_none());
+    }
+
+    #[test]
+    fn failed_package_delete_keeps_card() {
+        let mut app = AndroidToolApp::from_config(AppConfig::default(), false);
+        let directory = std::env::temp_dir().join(format!(
+            "delete-failure-{}-{}.apk",
+            std::process::id(),
+            chrono::Local::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        app.installer.external_packages.push(directory.clone());
+        app.config
+            .external_packages
+            .push(directory.to_string_lossy().into_owned());
+        app.installer.selected_package = Some(directory.clone());
+        app.delete_package_from_disk(&directory);
+        assert!(
+            app.installer
+                .external_packages
+                .iter()
+                .any(|entry| same_package_path(entry, &directory))
+        );
+        assert_eq!(app.installer.selected_package, Some(directory.clone()));
+        assert_eq!(app.config.external_packages.len(), 1);
+        let _ = std::fs::remove_dir(directory);
+    }
+
+    #[test]
+    fn deleting_library_package_removes_source_file_and_card() {
+        let mut app = AndroidToolApp::from_config(AppConfig::default(), false);
+        let directory = util::apk_library_dir();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!(
+            "delete-library-{}-{}.apk",
+            std::process::id(),
+            chrono::Local::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_default()
+        ));
+        std::fs::write(&path, b"apk").unwrap();
+        app.refresh_package_library();
+        assert!(
+            app.installer
+                .apk_library
+                .iter()
+                .any(|entry| same_package_path(entry, &path))
+        );
+        app.installer.selected_package = Some(path.clone());
+        app.delete_package_from_disk(&path);
+        assert!(!path.exists());
+        assert!(
+            !app.installer
+                .apk_library
+                .iter()
+                .any(|entry| same_package_path(entry, &path))
+        );
+        assert!(app.installer.selected_package.is_none());
     }
 
     #[test]
