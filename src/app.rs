@@ -5203,53 +5203,77 @@ impl AndroidToolApp {
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.set_height(90.0);
+                            ui.set_height(68.0);
                             ui.horizontal(|ui| {
-                                let row_width = ui.available_width().max(0.0);
-                                let row_height = ui.spacing().interact_size.y;
+                                let action_width = 126.0;
+                                let info_width = (ui.available_width()
+                                    - action_width
+                                    - ui.spacing().item_spacing.x)
+                                    .max(100.0);
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(row_width, row_height),
+                                    egui::vec2(info_width, 64.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(name).size(14.0).strong(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(name);
+                                        ui.add_space(2.0);
+                                        let alias = if profile.key_alias.trim().is_empty() {
+                                            "尚未设置别名"
+                                        } else {
+                                            &profile.key_alias
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("别名 · {alias}"))
+                                                    .size(10.5)
+                                                    .color(colors.muted),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(alias);
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&profile.keystore_path)
+                                                    .size(9.5)
+                                                    .color(colors.muted),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&profile.keystore_path);
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(action_width, 64.0),
                                     Layout::right_to_left(Align::Center),
                                     |ui| {
-                                        if ui.small_button("删除").clicked() {
+                                        let delete = egui::Button::new(
+                                            RichText::new("删除").color(colors.red),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::new(1.0, theme::alpha(colors.red, 0.45)))
+                                        .corner_radius(7);
+                                        if ui.add_sized([54.0, 30.0], delete).clicked() {
                                             remove = Some(index);
                                         }
-                                        if ui.button("配置").clicked() {
+                                        if ui
+                                            .add_sized([54.0, 30.0], egui::Button::new("配置"))
+                                            .clicked()
+                                        {
                                             edit = Some(SigningEdit {
                                                 index: Some(index),
                                                 draft: profile.clone(),
                                                 error: None,
                                             });
                                         }
-                                        ui.add(
-                                            egui::Label::new(RichText::new(name).strong())
-                                                .truncate(),
-                                        )
-                                        .on_hover_text(name);
                                     },
                                 );
                             });
-                            let alias = if profile.key_alias.trim().is_empty() {
-                                "尚未设置别名"
-                            } else {
-                                &profile.key_alias
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(alias).size(10.5).color(colors.muted),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(alias);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&profile.keystore_path)
-                                        .size(9.5)
-                                        .color(colors.muted),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&profile.keystore_path);
                         });
                     ui.add_space(7.0);
                 }
