@@ -362,6 +362,7 @@ struct InstallerState {
     queue: VecDeque<InstallQueueItem>,
     session: Option<InstallSession>,
     active_name: Option<String>,
+    active_path: Option<PathBuf>,
     active_convert_only: bool,
     active_kind: Option<PackageKind>,
     progress: f32,
@@ -370,9 +371,9 @@ struct InstallerState {
     last_success: bool,
     converted: Option<PathBuf>,
     apk_library: Vec<PathBuf>,
-    selected_apks: BTreeSet<PathBuf>,
-    apk_library_rect: Option<Rect>,
-    apk_library_loaded: bool,
+    aab_library: Vec<PathBuf>,
+    selected_package: Option<PathBuf>,
+    package_library_loaded: bool,
     log_auto_scroll: bool,
 }
 
@@ -1006,25 +1007,41 @@ impl AndroidToolApp {
         self.set_page(Page::Installer);
     }
 
-    fn refresh_apk_library(&mut self) {
+    fn refresh_package_library(&mut self) {
         match crate::apk_library::scan() {
-            Ok(paths) => {
-                self.installer.apk_library = paths;
-                let library = &self.installer.apk_library;
-                self.installer
-                    .selected_apks
-                    .retain(|path| library.contains(path));
-            }
+            Ok(paths) => self.installer.apk_library = paths,
             Err(error) => self.toast(error, false),
+        }
+        match crate::apk_library::scan_aab() {
+            Ok(paths) => self.installer.aab_library = paths,
+            Err(error) => self.toast(error, false),
+        }
+        let selected_exists = self
+            .installer
+            .selected_package
+            .as_ref()
+            .is_some_and(|path| {
+                self.installer.apk_library.contains(path)
+                    || self.installer.aab_library.contains(path)
+            });
+        if !selected_exists {
+            self.installer.selected_package = None;
         }
     }
 
-    fn import_apk_to_library(&mut self, path: &Path) {
-        match crate::apk_library::import(path) {
+    fn import_package_to_library(&mut self, path: &Path) {
+        match crate::apk_library::import_package(path) {
             Ok(imported) => {
-                self.refresh_apk_library();
-                self.installer.selected_apks.insert(imported.clone());
-                self.toast(format!("已保存 APK：{}", util::file_name(&imported)), true);
+                self.refresh_package_library();
+                self.installer.selected_package = Some(imported.clone());
+                self.toast(
+                    format!(
+                        "已导入安装包：{} ({})",
+                        util::file_name(&imported),
+                        PackageKind::detect(&imported).label()
+                    ),
+                    true,
+                );
             }
             Err(error) => self.toast(error, false),
         }
@@ -1082,6 +1099,7 @@ impl AndroidToolApp {
             cancel: None,
         };
         self.installer.active_name = Some(util::file_name(&item.path));
+        self.installer.active_path = Some(item.path.clone());
         self.installer.active_convert_only = item.convert_only;
         self.installer.active_kind = Some(item.kind);
         self.installer.log_auto_scroll = true;
@@ -1119,7 +1137,7 @@ impl AndroidToolApp {
                 }
                 InstallEvent::Converted(path) => {
                     self.installer.converted = Some(path);
-                    self.refresh_apk_library();
+                    self.refresh_package_library();
                 }
                 InstallEvent::Finished {
                     success,
@@ -1153,7 +1171,7 @@ impl AndroidToolApp {
                         self.installer.converted = converted;
                     }
                     if self.installer.active_kind == Some(PackageKind::Aab) {
-                        self.refresh_apk_library();
+                        self.refresh_package_library();
                     }
                     if !cancelled {
                         self.toast(message, success);
@@ -1646,19 +1664,11 @@ impl AndroidToolApp {
 
         for path in dropped {
             let kind = PackageKind::detect(&path);
-            let over_library = self.page == Page::Installer
-                && self.installer.apk_library_rect.is_some_and(|rect| {
-                    ctx.input(|input| {
-                        input
-                            .pointer
-                            .latest_pos()
-                            .is_some_and(|pos| rect.contains(pos))
-                    })
-                });
-            if kind == PackageKind::Apk && over_library {
-                self.import_apk_to_library(&path);
-            } else if kind != PackageKind::Unknown && self.config.auto_install_drops {
-                self.enqueue_package(path, false);
+            if kind != PackageKind::Unknown
+                && (self.page == Page::Installer || self.config.auto_install_drops)
+            {
+                self.import_package_to_library(&path);
+                self.set_page(Page::Installer);
             } else {
                 if let Some(parent) = path.parent() {
                     self.load_local_dir(parent.to_path_buf());
@@ -3695,16 +3705,16 @@ impl AndroidToolApp {
 
     fn page_installer(&mut self, ui: &mut Ui) {
         let colors = theme::palette(ui.ctx());
-        if !self.installer.apk_library_loaded {
-            self.refresh_apk_library();
-            self.installer.apk_library_loaded = true;
+        if !self.installer.package_library_loaded {
+            self.refresh_package_library();
+            self.installer.package_library_loaded = true;
         }
         ui.horizontal_wrapped(|ui| {
             self.stat_card(
                 ui,
-                "队列",
-                &self.installer.queue.len().to_string(),
-                "项",
+                "安装包",
+                &(self.installer.apk_library.len() + self.installer.aab_library.len()).to_string(),
+                "个",
                 colors.orange,
                 Icon::Package,
             );
@@ -3760,127 +3770,335 @@ impl AndroidToolApp {
                 if ui.button("密钥管理").clicked() {
                     self.installer.signing_drawer_open = true;
                 }
+                if ui.button("刷新列表").clicked() {
+                    self.refresh_package_library();
+                }
             });
         });
+        self.installer_package_panel(ui);
         if self.installer.active_name.is_some() {
+            ui.add_space(14.0);
             self.install_task_panel(ui);
         }
-        if !self.installer.queue.is_empty() {
-            self.install_queue_panel(ui);
-        }
-        ui.add_space(8.0);
-
-        let drop_response = Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(43, 218, 195, 8))
-            .stroke(Stroke::new(1.0, theme::alpha(colors.accent, 0.35)))
-            .corner_radius(16)
-            .inner_margin(Margin::same(22))
-            .show(ui, |ui| {
-                ui.set_min_height(112.0);
-                ui.vertical_centered(|ui| {
-                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-                    paint_icon(
-                        ui.painter(),
-                        icon_rect.shrink(5.0),
-                        Icon::Package,
-                        colors.accent,
-                    );
-                    ui.label(
-                        RichText::new("拖拽 APK / AAB / APKS 到此，自动识别并安装")
-                            .size(14.0)
-                            .strong(),
-                    );
-                    ui.label(
-                        RichText::new("AAB 转换后的 APK 会保存到 APK 列表目录")
-                            .size(10.5)
-                            .color(colors.muted),
-                    );
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("选择并安装").color(colors.bg))
-                                    .fill(colors.accent)
-                                    .corner_radius(9),
-                            )
-                            .clicked()
-                        {
-                            if let Some(paths) = rfd::FileDialog::new()
-                                .add_filter("Android 安装包", &["apk", "aab", "apks"])
-                                .pick_files()
-                            {
-                                for path in paths {
-                                    self.enqueue_package(path, false);
-                                }
-                            }
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new("AAB 仅转换")
-                                    .fill(colors.card)
-                                    .corner_radius(9),
-                            )
-                            .clicked()
-                        {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Android App Bundle", &["aab"])
-                                .pick_file()
-                            {
-                                self.enqueue_package(path, true);
-                            }
-                        }
-                    });
-                });
-            })
-            .response;
-        if drop_response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-
-        ui.add_space(14.0);
-        self.apk_library_panel(ui);
     }
 
-    fn install_queue_panel(&mut self, ui: &mut Ui) {
+    fn installer_package_panel(&mut self, ui: &mut Ui) {
         let colors = theme::palette(ui.ctx());
-        let mut cancel = None;
         self.card_frame(ui).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            let hint = if self.installer.session.is_some() {
-                "当前任务结束后依次执行"
-            } else if self
-                .installer
-                .queue
-                .front()
-                .is_some_and(|item| item.kind == PackageKind::Aab && item.signing.is_none())
-            {
-                "等待确认 AAB 签名密钥"
-            } else {
-                "等待设备与 ADB 就绪"
-            };
-            self.section_title(ui, "等待队列", hint);
-            ScrollArea::vertical()
-                .id_salt("install-queue")
-                .max_height(150.0)
-                .show(ui, |ui| {
-                    for (index, item) in self.installer.queue.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            self.status_chip(ui, item.kind.label(), colors.orange);
-                            if item.convert_only {
-                                ui.label(RichText::new("仅转换").size(10.0).color(colors.muted));
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("取消").clicked() {
-                                    cancel = Some(index);
-                                }
-                                ui.add(egui::Label::new(util::file_name(&item.path)).truncate())
-                                    .on_hover_text(item.path.display().to_string());
-                            });
-                        });
+            self.section_title(
+                ui,
+                "安装包",
+                "拖入后复制到安装器目录，选择卡片再执行对应操作",
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(RichText::new("添加安装包").color(colors.bg))
+                            .fill(colors.accent)
+                            .corner_radius(9),
+                    )
+                    .clicked()
+                {
+                    if let Some(paths) = rfd::FileDialog::new()
+                        .add_filter("Android 安装包", &["apk", "aab", "apks"])
+                        .pick_files()
+                    {
+                        for path in paths {
+                            self.import_package_to_library(&path);
+                        }
                     }
-                });
+                }
+                if ui.button("打开 APK 目录").clicked() {
+                    if let Err(error) = util::ensure_dir(&util::apk_library_dir()) {
+                        self.toast(error, false);
+                    } else {
+                        util::open_folder(&util::apk_library_dir());
+                    }
+                }
+                if ui.button("打开 AAB 目录").clicked() {
+                    if let Err(error) = util::ensure_dir(&util::aab_library_dir()) {
+                        self.toast(error, false);
+                    } else {
+                        util::open_folder(&util::aab_library_dir());
+                    }
+                }
+            });
+
+            let packages: Vec<PathBuf> = self
+                .installer
+                .apk_library
+                .iter()
+                .chain(self.installer.aab_library.iter())
+                .cloned()
+                .collect();
+            ui.add_space(10.0);
+            if packages.is_empty() {
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(43, 218, 195, 8))
+                    .stroke(Stroke::new(1.0, theme::alpha(colors.accent, 0.35)))
+                    .corner_radius(14)
+                    .inner_margin(Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_min_height(112.0);
+                        ui.vertical_centered(|ui| {
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                            paint_icon(
+                                ui.painter(),
+                                icon_rect.shrink(5.0),
+                                Icon::Package,
+                                colors.accent,
+                            );
+                            ui.label(
+                                RichText::new("拖拽 APK / AAB / APKS 到此")
+                                    .size(14.0)
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "安装包会先复制到安装器目录；AAB 选择卡片后可转换或转换并安装",
+                                )
+                                .size(10.5)
+                                .color(colors.muted),
+                            );
+                        });
+                    });
+            } else {
+                let gap = 12.0;
+                let available = ui.available_width().max(240.0);
+                let columns = (((available + gap) / (252.0 + gap)).floor() as usize).clamp(1, 4);
+                let card_width = ((available - gap * columns.saturating_sub(1) as f32)
+                    / columns as f32)
+                    .max(180.0);
+                let mut clicked = None;
+                ScrollArea::vertical()
+                    .id_salt("installer-package-grid")
+                    .max_height(390.0)
+                    .show(ui, |ui| {
+                        for (row_index, row) in packages.chunks(columns).enumerate() {
+                            if row_index > 0 {
+                                ui.add_space(gap);
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for path in row {
+                                    let kind = PackageKind::detect(path);
+                                    let (status, status_color) =
+                                        self.installer_package_status(path, kind, colors);
+                                    let response = installer_package_card(
+                                        ui,
+                                        path,
+                                        kind,
+                                        self.installer.selected_package.as_deref()
+                                            == Some(path.as_path()),
+                                        &status,
+                                        status_color,
+                                        card_width,
+                                    );
+                                    if response.clicked() {
+                                        clicked = Some(path.clone());
+                                    }
+                                }
+                            });
+                        }
+                    });
+                if let Some(path) = clicked {
+                    self.installer.selected_package = Some(path);
+                }
+                ui.add_space(10.0);
+                self.installer_selection_panel(ui);
+            }
         });
-        if let Some(index) = cancel {
+    }
+
+    fn installer_package_status(
+        &self,
+        path: &Path,
+        kind: PackageKind,
+        colors: theme::Palette,
+    ) -> (String, Color32) {
+        if self.installer.active_path.as_deref() == Some(path) {
+            if self.installer.session.is_some() {
+                let stage = util::truncate_chars(&self.installer.stage, 18);
+                return (format!("运行中 · {stage}"), colors.accent);
+            }
+            return match self.installer.stage.as_str() {
+                "完成" => ("已完成".to_owned(), colors.green),
+                "已取消" => ("已取消".to_owned(), colors.orange),
+                "失败" => ("失败".to_owned(), colors.red),
+                _ => ("最近任务".to_owned(), colors.muted),
+            };
+        }
+        if let Some((index, item)) = self
+            .installer
+            .queue
+            .iter()
+            .enumerate()
+            .find(|(_, item)| item.path == path)
+        {
+            if index == 0 && item.kind == PackageKind::Aab && item.signing.is_none() {
+                return ("等待签名".to_owned(), colors.orange);
+            }
+            return ("排队中".to_owned(), colors.orange);
+        }
+        match kind {
+            PackageKind::Apk | PackageKind::Apks => ("可安装".to_owned(), colors.green),
+            PackageKind::Aab => ("待转换".to_owned(), colors.orange),
+            PackageKind::Unknown => ("不支持".to_owned(), colors.red),
+        }
+    }
+
+    fn installer_selection_panel(&mut self, ui: &mut Ui) {
+        let colors = theme::palette(ui.ctx());
+        let Some(path) = self.installer.selected_package.clone() else {
+            ui.label(
+                RichText::new("选择一张安装包卡片后，这里会显示可用操作。")
+                    .size(10.5)
+                    .color(colors.muted),
+            );
+            return;
+        };
+        let kind = PackageKind::detect(&path);
+        let queued = self
+            .installer
+            .queue
+            .iter()
+            .position(|item| item.path == path);
+        let active = self.installer.active_path.as_deref() == Some(path.as_path())
+            && self.installer.session.is_some();
+        let mut convert_only = false;
+        let mut install = false;
+        let mut cancel_queue = None;
+        let type_color = match kind {
+            PackageKind::Apk => colors.green,
+            PackageKind::Aab => colors.orange,
+            PackageKind::Apks => colors.blue,
+            PackageKind::Unknown => colors.red,
+        };
+        Frame::new()
+            .fill(colors.bg_soft)
+            .stroke(Stroke::new(1.0, theme::alpha(type_color, 0.35)))
+            .corner_radius(14)
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    self.status_chip(ui, kind.label(), type_color);
+                    ui.add(
+                        egui::Label::new(RichText::new(util::file_name(&path)).size(14.0).strong())
+                            .truncate(),
+                    )
+                    .on_hover_text(path.display().to_string());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(package_size_label(&path))
+                                .size(10.5)
+                                .color(colors.muted),
+                        );
+                    });
+                });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(path.display().to_string())
+                            .monospace()
+                            .size(9.5)
+                            .color(colors.muted),
+                    )
+                    .truncate(),
+                );
+                ui.add_space(6.0);
+                if active {
+                    ui.label(
+                        RichText::new("任务正在运行，可在下方进度卡片中暂停、继续或取消。")
+                            .size(10.5)
+                            .color(colors.accent),
+                    );
+                } else if let Some(index) = queued {
+                    ui.horizontal_wrapped(|ui| {
+                        let waiting_signing = index == 0
+                            && kind == PackageKind::Aab
+                            && self
+                                .installer
+                                .queue
+                                .front()
+                                .is_some_and(|item| item.signing.is_none());
+                        ui.label(
+                            RichText::new(if waiting_signing {
+                                "等待选择 AAB 签名密钥"
+                            } else {
+                                "已在安装队列中"
+                            })
+                            .size(10.5)
+                            .color(colors.orange),
+                        );
+                        if ui.button("取消排队").clicked() {
+                            cancel_queue = Some(index);
+                        }
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| match kind {
+                        PackageKind::Aab => {
+                            if ui
+                                .add(
+                                    egui::Button::new("转换 APK")
+                                        .fill(colors.card)
+                                        .corner_radius(9),
+                                )
+                                .clicked()
+                            {
+                                convert_only = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("转换并安装").color(colors.bg))
+                                        .fill(colors.accent)
+                                        .corner_radius(9),
+                                )
+                                .clicked()
+                            {
+                                install = true;
+                            }
+                            ui.label(
+                                RichText::new("AAB 会先选择签名密钥，再交给 bundletool 处理")
+                                    .size(10.0)
+                                    .color(colors.muted),
+                            );
+                        }
+                        PackageKind::Apk | PackageKind::Apks => {
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("直接安装").color(colors.bg))
+                                        .fill(colors.accent)
+                                        .corner_radius(9),
+                                )
+                                .clicked()
+                            {
+                                install = true;
+                            }
+                            ui.label(
+                                RichText::new("安装到顶部当前选中的设备")
+                                    .size(10.0)
+                                    .color(colors.muted),
+                            );
+                        }
+                        PackageKind::Unknown => {
+                            ui.label(
+                                RichText::new("不支持的安装包类型")
+                                    .size(10.5)
+                                    .color(colors.red),
+                            );
+                        }
+                    });
+                }
+            });
+        if let Some(index) = cancel_queue {
             self.cancel_queued_install(index);
+        } else if convert_only {
+            self.enqueue_package(path, true);
+        } else if install {
+            self.enqueue_package(path, false);
         }
     }
 
@@ -4064,119 +4282,6 @@ impl AndroidToolApp {
                 });
             }
         });
-    }
-
-    fn apk_library_panel(&mut self, ui: &mut Ui) {
-        let colors = theme::palette(ui.ctx());
-        let mut install = Vec::new();
-        let response = self.card_frame(ui).show(ui, |ui| {
-            self.section_title(ui, "APK 列表", "拖入 APK 保存到列表，勾选后可反复安装");
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("添加 APK").clicked() {
-                    if let Some(paths) = rfd::FileDialog::new()
-                        .add_filter("Android APK", &["apk"])
-                        .pick_files()
-                    {
-                        for path in paths {
-                            self.import_apk_to_library(&path);
-                        }
-                    }
-                }
-                if ui.button("刷新列表").clicked() {
-                    self.refresh_apk_library();
-                }
-                if ui.button("打开 APK 目录").clicked() {
-                    if let Err(error) = util::ensure_dir(&util::apk_library_dir()) {
-                        self.toast(error, false);
-                    } else {
-                        util::open_folder(&util::apk_library_dir());
-                    }
-                }
-                if ui.button("全选").clicked() {
-                    self.installer.selected_apks =
-                        self.installer.apk_library.iter().cloned().collect();
-                }
-                if ui.button("取消选择").clicked() {
-                    self.installer.selected_apks.clear();
-                }
-            });
-            if self.installer.apk_library.is_empty() {
-                ui.add_space(12.0);
-                ui.label(
-                    RichText::new("将一个或多个 APK 拖到此区域，或点击“添加 APK”。")
-                        .color(colors.muted),
-                );
-                ui.label(
-                    RichText::new("AAB 转换后的 APK 自动保留并显示在这里，重启后仍可使用。")
-                        .size(11.0)
-                        .color(colors.muted),
-                );
-                ui.add_space(12.0);
-            } else {
-                ScrollArea::vertical()
-                    .id_salt("apk-library-list")
-                    .max_height(220.0)
-                    .show(ui, |ui| {
-                        for path in &self.installer.apk_library {
-                            ui.horizontal(|ui| {
-                                let mut selected = self.installer.selected_apks.contains(path);
-                                if ui.checkbox(&mut selected, "").changed() {
-                                    if selected {
-                                        self.installer.selected_apks.insert(path.clone());
-                                    } else {
-                                        self.installer.selected_apks.remove(path);
-                                    }
-                                }
-                                let size = std::fs::metadata(path)
-                                    .map(|meta| meta.len() as f64 / 1024.0 / 1024.0)
-                                    .unwrap_or(0.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(util::file_name(path)).size(12.0),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(path.display().to_string());
-                                ui.label(
-                                    RichText::new(format!("{size:.1} MB"))
-                                        .size(10.5)
-                                        .color(colors.muted),
-                                );
-                                if ui.small_button("安装").clicked() {
-                                    install.push(path.clone());
-                                }
-                            });
-                        }
-                    });
-            }
-            ui.horizontal_wrapped(|ui| {
-                let count = self.installer.selected_apks.len();
-                if ui
-                    .add_enabled(
-                        count > 0,
-                        egui::Button::new(format!("安装选中 APK（{count}）")),
-                    )
-                    .clicked()
-                {
-                    install.extend(
-                        self.installer
-                            .apk_library
-                            .iter()
-                            .filter(|path| self.installer.selected_apks.contains(*path))
-                            .cloned(),
-                    );
-                }
-                ui.label(
-                    RichText::new("安装到顶部所选设备，多个 APK 按顺序执行")
-                        .size(10.5)
-                        .color(colors.muted),
-                );
-            });
-        });
-        self.installer.apk_library_rect = Some(response.response.rect);
-        for path in install {
-            self.enqueue_package(path, false);
-        }
     }
 
     fn virtual_gamepad(&mut self, ui: &mut Ui) {
@@ -6231,18 +6336,6 @@ impl AndroidToolApp {
     fn show_drop_overlay(&self, ctx: &egui::Context) {
         let colors = theme::palette(ctx);
         let hovering = ctx.input(|input| !input.raw.hovered_files.is_empty());
-        if self.page == Page::Installer
-            && self.installer.apk_library_rect.is_some_and(|rect| {
-                ctx.input(|input| {
-                    input
-                        .pointer
-                        .latest_pos()
-                        .is_some_and(|pos| rect.contains(pos))
-                })
-            })
-        {
-            return;
-        }
         let alpha = ctx.animate_bool_with_time(Id::new("drop-overlay"), hovering, 0.14);
         if alpha <= 0.001 {
             return;
@@ -6281,7 +6374,7 @@ impl AndroidToolApp {
         painter.text(
             inner.center() + egui::vec2(0.0, 62.0),
             Align2::CENTER_CENTER,
-            "APK 可拖入安装器列表保存；AAB / APKS 进入安装队列",
+            "APK / AAB / APKS 会复制到安装器列表，选择卡片后再执行操作",
             FontId::new(11.0, egui::FontFamily::Proportional),
             theme::alpha(colors.muted, alpha),
         );
@@ -6381,6 +6474,136 @@ impl eframe::App for AndroidToolApp {
         }
         self.show_toasts(ctx);
     }
+}
+
+fn package_size_label(path: &Path) -> String {
+    std::fs::metadata(path)
+        .map(|meta| format!("{:.1} MB", meta.len() as f64 / 1024.0 / 1024.0))
+        .unwrap_or_else(|_| "大小未知".to_owned())
+}
+
+fn installer_package_card(
+    ui: &mut Ui,
+    path: &Path,
+    kind: PackageKind,
+    selected: bool,
+    status: &str,
+    status_color: Color32,
+    width: f32,
+) -> egui::Response {
+    let colors = theme::palette(ui.ctx());
+    let type_color = match kind {
+        PackageKind::Apk => colors.green,
+        PackageKind::Aab => colors.orange,
+        PackageKind::Apks => colors.blue,
+        PackageKind::Unknown => colors.red,
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 118.0), Sense::click());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        14,
+        if selected {
+            theme::mix(colors.panel, colors.accent_dark, 0.25)
+        } else if response.hovered() {
+            colors.card_hover
+        } else {
+            colors.panel
+        },
+    );
+    painter.rect_stroke(
+        rect,
+        14,
+        Stroke::new(
+            if selected { 1.5 } else { 1.0 },
+            if selected {
+                colors.accent
+            } else {
+                colors.border
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    if selected {
+        painter.rect_filled(
+            Rect::from_min_size(rect.min + egui::vec2(0.0, 18.0), egui::vec2(3.0, 82.0)),
+            2,
+            colors.accent,
+        );
+    }
+
+    let icon_center = rect.min + egui::vec2(28.0, 31.0);
+    painter.circle_filled(
+        icon_center,
+        17.0,
+        Color32::from_rgba_unmultiplied(type_color.r(), type_color.g(), type_color.b(), 24),
+    );
+    paint_icon(
+        &painter,
+        Rect::from_center_size(icon_center, Vec2::splat(17.0)),
+        Icon::Package,
+        type_color,
+    );
+
+    let type_galley = painter.layout_no_wrap(
+        kind.label().to_owned(),
+        FontId::new(9.5, egui::FontFamily::Proportional),
+        type_color,
+    );
+    let chip_width = type_galley.size().x + 18.0;
+    let chip_rect = Rect::from_min_size(
+        egui::pos2(rect.right() - chip_width - 14.0, rect.top() + 14.0),
+        egui::vec2(chip_width, 21.0),
+    );
+    painter.rect_filled(
+        chip_rect,
+        10,
+        Color32::from_rgba_unmultiplied(type_color.r(), type_color.g(), type_color.b(), 22),
+    );
+    painter.galley(
+        chip_rect.left_center() + egui::vec2(9.0, -type_galley.size().y / 2.0),
+        type_galley,
+        type_color,
+    );
+
+    let title_rect = Rect::from_min_max(
+        rect.min + egui::vec2(52.0, 12.0),
+        egui::pos2(chip_rect.left() - 8.0, rect.top() + 48.0),
+    );
+    let max_chars = ((title_rect.width() / 7.0) as usize).clamp(8, 34);
+    painter.text(
+        title_rect.left_center(),
+        Align2::LEFT_CENTER,
+        util::truncate_chars(&util::file_name(path), max_chars),
+        FontId::new(13.0, egui::FontFamily::Proportional),
+        colors.text,
+    );
+    painter.text(
+        rect.min + egui::vec2(52.0, 52.0),
+        Align2::LEFT_CENTER,
+        package_size_label(path),
+        FontId::new(9.5, egui::FontFamily::Proportional),
+        colors.muted,
+    );
+
+    let status_rect = Rect::from_min_max(
+        rect.min + egui::vec2(16.0, 78.0),
+        rect.max - egui::vec2(14.0, 8.0),
+    );
+    painter.circle_filled(
+        status_rect.left_center() + egui::vec2(3.0, 0.0),
+        3.0,
+        status_color,
+    );
+    let status_chars = ((status_rect.width() - 14.0) / 6.2) as usize;
+    painter.text(
+        status_rect.left_center() + egui::vec2(12.0, 0.0),
+        Align2::LEFT_CENTER,
+        util::truncate_chars(status, status_chars.max(4)),
+        FontId::new(9.5, egui::FontFamily::Proportional),
+        status_color,
+    );
+    response.on_hover_text(path.display().to_string())
 }
 
 fn device_picker_card(
@@ -7736,20 +7959,56 @@ drwxrwx--- 2 root sdcard_rw 4096 2026-11-11 10:20 Download
     }
 
     #[test]
+    fn importing_aab_only_adds_it_to_installer_library() {
+        let mut app = AndroidToolApp::from_config(AppConfig::default(), false);
+        let name = format!(
+            "drop-test-{}-{}.aab",
+            std::process::id(),
+            chrono::Local::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_default()
+        );
+        let source = std::env::temp_dir().join(&name);
+        std::fs::write(&source, b"test bundle").unwrap();
+        app.import_package_to_library(&source);
+        let imported = app
+            .installer
+            .aab_library
+            .iter()
+            .find(|path| path.file_name().and_then(|name| name.to_str()) == Some(name.as_str()))
+            .cloned();
+        assert!(imported.is_some(), "imported AAB card was not added");
+        assert!(app.installer.queue.is_empty());
+        assert!(app.installer.session.is_none());
+        assert_eq!(app.installer.selected_package, imported);
+        if let Some(imported) = imported {
+            assert_eq!(PackageKind::detect(&imported), PackageKind::Aab);
+            let _ = std::fs::remove_file(imported);
+        }
+        let _ = std::fs::remove_file(source);
+    }
+
+    #[test]
     fn installer_layout_fits_narrow_and_wide_content_areas() {
         for width in [720.0, 900.0, 1400.0] {
             let ctx = egui::Context::default();
             theme::setup(&ctx);
             let mut app = AndroidToolApp::from_config(AppConfig::default(), false);
+            app.installer.package_library_loaded = true;
             app.installer.apk_library = (0..4)
                 .map(|index| PathBuf::from(format!("C:/apks/long-application-name-{index}.apk")))
                 .collect();
+            app.installer.aab_library = (0..2)
+                .map(|index| PathBuf::from(format!("C:/aabs/long-bundle-name-{index}.aab")))
+                .collect();
+            app.installer.selected_package = app.installer.aab_library.first().cloned();
             app.installer.logs.push((
                 InstallLogLevel::Output,
                 "12:34:56".into(),
                 "bundletool output ".repeat(15),
             ));
             app.installer.active_name = Some("application.aab".into());
+            app.installer.active_path = app.installer.aab_library.first().cloned();
             app.installer.active_kind = Some(PackageKind::Aab);
             app.installer.stage = "生成通用 APK（bundletool）".into();
             let input = egui::RawInput {

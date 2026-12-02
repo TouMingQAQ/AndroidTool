@@ -28,6 +28,10 @@ pub fn apk_library_dir() -> PathBuf {
     install_dir().join("apks")
 }
 
+pub fn aab_library_dir() -> PathBuf {
+    install_dir().join("aabs")
+}
+
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
     hide_console(&mut command);

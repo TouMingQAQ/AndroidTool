@@ -8,10 +8,14 @@ use crate::util;
 
 /// Converted APKs and imported APKs both survive application restarts.
 pub fn scan() -> Result<Vec<PathBuf>, String> {
-    scan_directories(&[util::apk_library_dir()])
+    scan_directories(&[util::apk_library_dir()], &["apk", "apks"])
 }
 
-fn scan_directories(directories: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+pub fn scan_aab() -> Result<Vec<PathBuf>, String> {
+    scan_directories(&[util::aab_library_dir()], &["aab"])
+}
+
+fn scan_directories(directories: &[PathBuf], extensions: &[&str]) -> Result<Vec<PathBuf>, String> {
     let mut paths = Vec::new();
     for directory in directories {
         let entries = match fs::read_dir(directory) {
@@ -19,20 +23,16 @@ fn scan_directories(directories: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
                 return Err(format!(
-                    "无法读取 APK 列表目录 {}：{error}",
+                    "无法读取安装包列表目录 {}：{error}",
                     directory.display()
                 ));
             }
         };
         for entry in entries {
             let path = entry
-                .map_err(|error| format!("无法读取 APK 列表：{error}"))?
+                .map_err(|error| format!("无法读取安装包列表：{error}"))?
                 .path();
-            if path.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
-            {
+            if path.is_file() && has_extension(&path, extensions) {
                 paths.push(path);
             }
         }
@@ -43,8 +43,28 @@ fn scan_directories(directories: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Copy rather than remember the source path, so moving the source does not break the library.
-pub fn import(source: &Path) -> Result<PathBuf, String> {
-    import_into(source, &util::apk_library_dir())
+pub fn import_package(source: &Path) -> Result<PathBuf, String> {
+    let extension = source
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| format!("安装包文件名无效：{}", source.display()))?;
+    match extension.as_str() {
+        "apk" => import_into(source, &util::apk_library_dir(), "apk"),
+        "apks" => import_into(source, &util::apk_library_dir(), "apks"),
+        "aab" => import_into(source, &util::aab_library_dir(), "aab"),
+        _ => Err(format!("不支持的安装包：{}", source.display())),
+    }
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extensions
+                .iter()
+                .any(|allowed| extension.eq_ignore_ascii_case(allowed))
+        })
 }
 
 fn fingerprint(path: &Path) -> Result<Vec<u8>, String> {
@@ -61,19 +81,20 @@ fn fingerprint(path: &Path) -> Result<Vec<u8>, String> {
     Ok(hash.finish().as_ref().to_vec())
 }
 
-fn import_into(source: &Path, directory: &Path) -> Result<PathBuf, String> {
-    if !source.is_file()
-        || !source
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("apk"))
-    {
-        return Err(format!("请选择有效的 APK 文件：{}", source.display()));
+fn import_into(source: &Path, directory: &Path, extension: &str) -> Result<PathBuf, String> {
+    let label = match extension {
+        "aab" => "AAB",
+        "apks" => "APKS",
+        _ => "APK",
+    };
+    if !source.is_file() || !has_extension(source, &[extension]) {
+        return Err(format!("请选择有效的 {label} 文件：{}", source.display()));
     }
-    fs::create_dir_all(directory).map_err(|error| format!("无法创建 APK 列表目录：{error}"))?;
-    let name = source.file_name().ok_or("APK 文件名无效")?;
+    fs::create_dir_all(directory).map_err(|error| format!("无法创建 {label} 列表目录：{error}"))?;
+    let name = source.file_name().ok_or("安装包文件名无效")?;
     let stem = source
         .file_stem()
-        .ok_or("APK 文件名无效")?
+        .ok_or("安装包文件名无效")?
         .to_string_lossy();
     let mut index = 0u32;
     let mut source_hash = None;
@@ -81,7 +102,7 @@ fn import_into(source: &Path, directory: &Path) -> Result<PathBuf, String> {
         let target = if index == 0 {
             directory.join(name)
         } else {
-            directory.join(format!("{stem}-{index}.apk"))
+            directory.join(format!("{stem}-{index}.{extension}"))
         };
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -115,12 +136,12 @@ fn import_into(source: &Path, directory: &Path) -> Result<PathBuf, String> {
                             .is_some_and(|source_hash| source_hash != &hash) =>
                     {
                         let _ = fs::remove_file(&target);
-                        return Err("导入 APK 时源文件发生变化，请重试".into());
+                        return Err(format!("导入 {label} 时源文件发生变化，请重试"));
                     }
                     Ok(_) => return Ok(target),
                     Err(error) => {
                         let _ = fs::remove_file(&target);
-                        return Err(format!("导入 APK 失败：{error}"));
+                        return Err(format!("导入 {label} 失败：{error}"));
                     }
                 }
             }
@@ -139,9 +160,9 @@ fn import_into(source: &Path, directory: &Path) -> Result<PathBuf, String> {
                         return Ok(target);
                     }
                 }
-                index = index.checked_add(1).ok_or("同名 APK 数量过多")?;
+                index = index.checked_add(1).ok_or("同名安装包数量过多")?;
             }
-            Err(error) => return Err(format!("无法保存 APK：{error}")),
+            Err(error) => return Err(format!("无法保存 {label}：{error}")),
         }
     }
 }
@@ -158,16 +179,33 @@ mod tests {
         let library = root.join("library");
         fs::create_dir_all(source.parent().unwrap()).unwrap();
         fs::write(&source, b"first apk").unwrap();
-        let first = import_into(&source, &library).unwrap();
-        assert_eq!(import_into(&source, &library).unwrap(), first);
-        assert_eq!(import_into(&first, &library).unwrap(), first);
+        let first = import_into(&source, &library, "apk").unwrap();
+        assert_eq!(import_into(&source, &library, "apk").unwrap(), first);
+        assert_eq!(import_into(&first, &library, "apk").unwrap(), first);
         fs::write(&source, b"other apk").unwrap();
-        let second = import_into(&source, &library).unwrap();
+        let second = import_into(&source, &library, "apk").unwrap();
         assert_ne!(first, second);
         assert_eq!(fs::read(&first).unwrap(), b"first apk");
         assert_eq!(fs::read(&source).unwrap(), b"other apk");
         assert_eq!(fs::read(&second).unwrap(), b"other apk");
-        assert_eq!(scan_directories(&[library]).unwrap().len(), 2);
+        assert_eq!(scan_directories(&[library], &["apk"]).unwrap().len(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imports_aab_without_renaming_it_to_apk() {
+        let root =
+            std::env::temp_dir().join(format!("androidtool-aab-library-{}", std::process::id()));
+        let source = root.join("source/demo.aab");
+        let library = root.join("library");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, b"bundle").unwrap();
+        let imported = import_into(&source, &library, "aab").unwrap();
+        assert_eq!(imported.file_name().unwrap(), "demo.aab");
+        assert_eq!(
+            scan_directories(&[library], &["aab"]).unwrap(),
+            vec![imported]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }
